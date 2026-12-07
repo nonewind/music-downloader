@@ -74,7 +74,6 @@
     --topbar-h: 64px;
     --nav-b: 0px;
     --dlbar-h: 0px;
-    --app-bottom: calc(var(--nav-b) + var(--dlbar-h));
 }
 
 @media (max-width: 767.98px) {
@@ -85,6 +84,11 @@
 }
 
 body.has-dlbar { --dlbar-h: 76px; }
+
+/* 底部要让出的高度（手机导航 + 下载条）。必须写在 body 上：写在 :root 时
+   calc 在 :root 就算完了，body.has-dlbar 改的 --dlbar-h 进不来，
+   下载条出现后最后一行和分页会被它盖住 */
+body { --app-bottom: calc(var(--nav-b) + var(--dlbar-h)); }
 
 /* ---------- Reset ---------- */
 html { -webkit-text-size-adjust: 100%; }

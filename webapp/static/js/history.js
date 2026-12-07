@@ -6,11 +6,39 @@
 // window.PLATFORM_META。渲染全部由 Alpine 模板绑定（x-for/x-text），本文件
 // 不拼任何 innerHTML（x-text 输出天然免转义）。
 //
-// 轮询策略：任务轮询定时器常开（500ms），内部条件跳过——页面在后台
-// （document.hidden）或任务区为空（hasActive=false）时不发请求，即
-// "无任务静默、有任务 0.5s"，与 base.html 的全局 2s 状态栏轮询并存。
-// 重试/重新下载会创建新任务，对应操作成功后立即 loadTasks() 刷新任务区
-// 并唤醒轮询（全局轮询不回写本页状态，页面自身负责唤醒）。
+// 刷新策略：本页不自己轮询。全站状态轮询（app.js，本页调成 1 秒）每轮
+// 发 md:queue-status 事件，带各状态数量和正在下的那首：
+//   - 数量、正在下的那首或已完成数变了 → 重新拉当前这一页任务
+//   - 都没变 → 只把正在下那首的进度写进列表，不发请求
+// 任务列表分页（每页 50 首），队列再长也只拉一页。
+// 重试/重新下载会创建新任务，对应操作成功后立即 loadTasks() 刷新任务区。
+
+// 分页按钮窗口：prev + 首页 + 前省略号(cur-3>2) + 当前±2 + 后省略号(cur+3<pages-1)
+// + 末页 + next；pages<=1 不渲染（与 ui.pagination 宏同型，任务和记录两处分页共用）
+function pagerWindow(cur, pages) {
+    if (!pages || pages <= 1) return [];
+    const items = [
+        { type: "prev", p: cur - 1, label: "\u00ab" },
+        { type: "num", p: 1, label: "1" },
+    ];
+    if (cur - 3 > 2) items.push({ type: "gap", label: "\u2026" });
+    const start = Math.max(2, cur - 2);
+    const end = Math.min(pages - 1, cur + 2);
+    for (let i = start; i <= end; i++) items.push({ type: "num", p: i, label: String(i) });
+    if (cur + 3 < pages - 1) items.push({ type: "gap", label: "\u2026" });
+    items.push({ type: "num", p: pages, label: String(pages) });
+    items.push({ type: "next", p: cur + 1, label: "\u00bb" });
+    return items;
+}
+
+// 点分页按钮要不要翻页（省略号、到头的上一页/下一页、当前页都不翻）
+function pagerTarget(it, cur, pages) {
+    if (it.type === "gap") return null;
+    if (it.type === "prev" && cur <= 1) return null;
+    if (it.type === "next" && cur >= pages) return null;
+    if (it.type === "num" && it.p === cur) return null;
+    return it.p;
+}
 
 function historyPage() {
     // 状态徽章映射（任务区与历史表共用；paused 为 0.7.0 新增：用户暂停）
@@ -40,12 +68,16 @@ function historyPage() {
         tab: "run",
 
         // ---- 任务区状态 ----
-        tasks: [],
-        pausedAll: false,        // 服务端全局暂停标记（随每轮 /api/tasks 校正）
-        hasActive: false,        // 任务区是否有任务（tasks.length>0），驱动轮询开关
+        tasks: [],               // 当前这一页的任务
+        taskPage: 1,
+        taskPages: 0,
+        taskPerPage: 50,
+        taskTotal: 0,            // 全部在途任务数（标签上的数字）
+        counts: { pending: 0, downloading: 0, paused: 0 },   // 全部在途任务各状态数量
+        pausedAll: false,        // 服务端全局暂停标记（随每轮状态校正）
         taskBusy: new Set(),     // 进行中的任务操作（"pk:action"），按钮防重
         allOpsBusy: false,       // 暂停全部/继续全部请求进行中
-        pollTimer: null,         // 500ms 定时器（init 启动，常开、内部跳过）
+        _taskSig: "",            // 上次拉列表时的状态指纹，变了才重新拉
 
         // ---- 历史区状态 ----
         songs: [],
@@ -77,21 +109,40 @@ function historyPage() {
         upChecked: new Set(),    // 勾选的 song_id
         upBusy: false,
 
-        // 防重入：上一轮请求未返回时跳过本轮（0.5s 轮询下必须）
+        // 防重入：上一次请求未返回时不并发，记下来回来后再拉一次
         _loadingTasks: false,
+        _reloadTasks: false,
 
         // Alpine 组件初始化
         async init() {
             await this.loadTasks();
             // 没有任务时直接看下载记录
-            if (!this.tasks.length) {
+            if (!this.taskTotal) {
                 this.tab = "his";
             }
             this.loadSongs();
-            this.pollTimer = setInterval(() => {
-                if (document.hidden || !this.hasActive) return;  // 后台/无任务静默
+            // 全站状态轮询在本页改成 1 秒一次，靠它的事件刷新任务区
+            window.setTaskStatusInterval(1000);
+            window.addEventListener("md:queue-status", (e) => this.onQueueStatus(e.detail));
+        },
+
+        // 状态指纹：数量、正在下的那首、这一批已完成数。任何一个变了，
+        // 说明有任务进出队列或换了一首在下，当前页的内容就可能变了
+        statusSig(s) {
+            const c = s.counts;
+            const cur = s.downloading ? s.downloading.pk : 0;
+            return [c.pending, c.downloading, c.paused, cur, s.batch_done, s.paused_all].join(",");
+        },
+
+        // 全站轮询每轮的汇总：变了就重新拉当前页，没变只更新进度
+        onQueueStatus(s) {
+            if (this.statusSig(s) !== this._taskSig) {
                 this.loadTasks();
-            }, 500);
+                return;
+            }
+            if (!s.downloading) return;
+            const t = this.tasks.find(x => x.pk === s.downloading.pk);
+            if (t) t.progress = s.downloading.progress;
         },
 
         // ============================================================
@@ -126,34 +177,51 @@ function historyPage() {
         // 全局按钮可用性按列表重算（与旧版一致）：
         // 暂停全部：无"可暂停"任务时禁用；继续全部：有已暂停任务或处于
         // 全局暂停态时启用（便于清除全局标记）
-        // 正在下载标签上方的数量：下载中 / 等待中 / 已暂停
+        // 正在下载标签上方的数量：下载中 / 等待中 / 已暂停（全部任务，不只这一页）
         countStatus(status) {
-            return this.tasks.filter(t => t.status === status).length;
+            return this.counts[status];
         },
 
         get canPauseAll() {
-            return this.tasks.some(t => t.status !== "paused");
+            return this.counts.pending + this.counts.downloading > 0;
         },
         get canResumeAll() {
-            return this.tasks.some(t => t.status === "paused") || this.pausedAll;
+            return this.counts.paused > 0 || this.pausedAll;
         },
 
-        // 加载任务列表。Alpine 按 pk 键控 diff 渲染：服务端状态（暂停/继续、
-        // 进度、错误信息）每轮校正徽章与按钮——包括被「暂停全部」或另一
-        // 浏览器页签改变的情况
-        async loadTasks() {
-            if (this._loadingTasks) return;
+        // 加载一页任务（不传 page 就是当前页）。Alpine 按 pk 键控 diff 渲染：
+        // 服务端状态（暂停/继续、进度、错误信息）每次校正徽章与按钮——包括被
+        // 「暂停全部」或另一浏览器页签改变的情况
+        async loadTasks(page) {
+            if (page) this.taskPage = page;
+            // 上一次还没回来：记下来，等它回来再拉一次（翻页不会丢）
+            if (this._loadingTasks) {
+                this._reloadTasks = true;
+                return;
+            }
             this._loadingTasks = true;
+            this._reloadTasks = false;
             try {
-                const data = await api("/api/tasks");
-                this.tasks = data.data || [];
-                this.pausedAll = !!data.paused_all;
-                this.hasActive = this.tasks.length > 0;
+                const params = new URLSearchParams({ page: this.taskPage, per_page: this.taskPerPage });
+                const data = await api("/api/tasks?" + params.toString());
+                // 当前页的任务都走完了（比如最后一页下完了），退到还有任务的最后一页
+                if (!data.data.length && data.pages > 0 && this.taskPage > data.pages) {
+                    this._loadingTasks = false;
+                    await this.loadTasks(data.pages);
+                    return;
+                }
+                this.tasks = data.data;
+                this.taskPages = data.pages;
+                this.taskTotal = data.total;
+                this.counts = data.counts;
+                this.pausedAll = data.paused_all;
+                this._taskSig = this.statusSig(data);
             } catch (e) {
                 console.error("加载任务失败:", e);
             } finally {
                 this._loadingTasks = false;
             }
+            if (this._reloadTasks) await this.loadTasks();
         },
 
         // 单任务 暂停/继续/优先下载/删除（action: pause|resume|prioritize|delete；删除需确认）
@@ -308,31 +376,20 @@ function historyPage() {
             else this.checked.delete(s.pk);
         },
 
-        // ---- 分页：ui-pagination 组件类；窗口算法与 ui.pagination 宏同型：
-        //      prev + 首页 + 前省略号(cur-3>2) + 当前±2 + 后省略号(cur+3<pages-1)
-        //      + 末页 + next；pages<=1 不渲染 ----
+        // ---- 分页：ui-pagination 组件类（窗口算法见文件头 pagerWindow） ----
         get pagerItems() {
-            const cur = this.page, pages = this.pages;
-            if (!pages || pages <= 1) return [];
-            const items = [
-                { type: "prev", p: cur - 1, label: "\u00ab" },
-                { type: "num", p: 1, label: "1" },
-            ];
-            if (cur - 3 > 2) items.push({ type: "gap", label: "\u2026" });
-            const start = Math.max(2, cur - 2);
-            const end = Math.min(pages - 1, cur + 2);
-            for (let i = start; i <= end; i++) items.push({ type: "num", p: i, label: String(i) });
-            if (cur + 3 < pages - 1) items.push({ type: "gap", label: "\u2026" });
-            items.push({ type: "num", p: pages, label: String(pages) });
-            items.push({ type: "next", p: cur + 1, label: "\u00bb" });
-            return items;
+            return pagerWindow(this.page, this.pages);
         },
         gotoPage(it) {
-            if (it.type === "gap") return;
-            if (it.type === "prev" && this.page <= 1) return;
-            if (it.type === "next" && this.page >= this.pages) return;
-            if (it.type === "num" && it.p === this.page) return;
-            this.loadSongs(it.p);
+            const p = pagerTarget(it, this.page, this.pages);
+            if (p) this.loadSongs(p);
+        },
+        get taskPagerItems() {
+            return pagerWindow(this.taskPage, this.taskPages);
+        },
+        gotoTaskPage(it) {
+            const p = pagerTarget(it, this.taskPage, this.taskPages);
+            if (p) this.loadTasks(p);
         },
 
         // ---- 展示辅助 ----
@@ -363,7 +420,7 @@ function historyPage() {
                     body: JSON.stringify({ song_ids: [String(s.id)], platform: s.platform || "" }),
                 });
                 showToast(data.msg, "重试");
-                await this.loadTasks();     // 重试产生新任务：刷新任务区并唤醒轮询
+                await this.loadTasks();     // 重试产生新任务：刷新任务区
                 this.loadSongs(this.page);
             } catch (e) {
                 showToast(e.message, "错误");
@@ -610,7 +667,7 @@ function historyPage() {
                 });
                 showToast(data.msg, "音质升级");
                 this.$store.modals.upgrade = false;
-                await this.loadTasks();     // 升级产生新任务：刷新任务区并唤醒轮询
+                await this.loadTasks();     // 升级产生新任务：刷新任务区
                 this.loadSongs(this.page);
             } catch (e) {
                 showToast(e.message, "错误");

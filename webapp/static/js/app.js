@@ -42,6 +42,15 @@ function showToast(msg, title = "提示", kind = "info") {
     setTimeout(dismiss, 3000);
 }
 
+// api() 超时的提示文案；调用方用 isTimeoutError 区分「等太久」和真的出错
+const API_TIMEOUT_MSG = "请求超时，请检查网络或服务状态";
+
+// 是不是 api() 等太久主动放弃（服务端可能还在做）。同步歌单、整页下载这类
+// 慢请求据此提示「还在后台做」，而不是报错
+function isTimeoutError(e) {
+    return e.message === API_TIMEOUT_MSG;
+}
+
 // API 请求封装（默认 15 秒超时；options.timeout 可覆盖。
 // v0.9.0.0 移除登录体系：401/403 不再做登录/改密跳转，统一按错误抛出）
 async function api(url, options = {}) {
@@ -72,7 +81,7 @@ async function api(url, options = {}) {
         return data;
     } catch (e) {
         if (e.name === "AbortError") {
-            throw new Error("请求超时，请检查网络或服务状态");
+            throw new Error(API_TIMEOUT_MSG);
         }
         throw e;
     } finally {
@@ -135,27 +144,27 @@ function get_current_quality_name(platform) {
 // 全局下载状态轮询（所有页面通用）
 // ============================================================
 // 每个页面都有底部下载条和导航上的失败角标，所以轮询放在全局 app.js。
-// 结果同时写进 Alpine 的 queue 仓库，页面可以按歌曲查到自己的任务进度
-// （找歌页的搜索结果行用它显示“下载中 62%”）。
+// 只查 /api/tasks/status：返回几个数和正在下的那首，和队列里有多少首无关，
+// 队列排了上千首也不会越轮询越慢。结果写进 Alpine 的 queue 仓库：
+//   downloading  正在下的那首（找歌页的搜索结果行用它显示“下载中 62%”）
+//   counts       各状态数量，failed 失败记录数
 async function refreshGlobalTaskStatus() {
     try {
-        const data = await api("/api/tasks");
-        const tasks = data.data || [];
-        const failedCount = data.failed_count || 0;
-        const pausedAll = !!data.paused_all;
+        const s = await api("/api/tasks/status");
 
         // 第 1 步：写入全局仓库（Alpine 还没启动时跳过，下一轮再写）
         if (window.Alpine && Alpine.store("queue")) {
-            Alpine.store("queue").tasks = tasks;
-            Alpine.store("queue").failed = failedCount;
+            const q = Alpine.store("queue");
+            q.downloading = s.downloading;
+            q.counts = s.counts;
+            q.failed = s.failed_count;
         }
 
         // 第 2 步：渲染下载条和失败角标
-        const batch = { done: data.batch_done, total: data.batch_total };
-        renderDlbar(tasks, pausedAll, failedCount, batch);
+        renderDlbar(s);
 
         // 第 3 步：广播队列变化，让页面刷新自己的行状态
-        broadcastQueueChange(tasks, pausedAll);
+        broadcastQueueChange(s);
     } catch (e) {
         // 静默失败：下载条是辅助信息，不应弹错提示
         console.error("刷新任务状态失败:", e);
@@ -163,37 +172,40 @@ async function refreshGlobalTaskStatus() {
 }
 
 // 队列变化广播：
-//   md:task-finished  有任务从队列里消失（下完、失败或被删）
+//   md:queue-status   每轮都发，detail 是这一轮的汇总（下载页据此决定要不要重新拉列表）
+//   md:task-finished  有任务离开了队列（下完、失败或被删）
 //   md:queue-idle     队列从有任务变成全空
-// 找歌页监听这两个事件，只查本地库刷新搜索结果行的状态
-let _prevTaskPks = new Set();
+// 找歌页监听后两个事件，只查本地库刷新搜索结果行的状态
+let _prevBatchDone = 0;
+let _prevTotal = 0;
 let _prevHasActive = false;
-function broadcastQueueChange(tasks, pausedAll) {
-    const pks = new Set(tasks.map(t => t.pk));
-    let someFinished = false;
-    for (const pk of _prevTaskPks) {
-        if (!pks.has(pk)) someFinished = true;
-    }
-    _prevTaskPks = pks;
+function broadcastQueueChange(s) {
+    window.dispatchEvent(new CustomEvent("md:queue-status", { detail: s }));
+
+    // 这一批已完成数变多，或者队列整个清空（这一批结束、计数归零），都说明有任务离开
+    const someFinished = s.batch_done > _prevBatchDone || (_prevTotal > 0 && s.total === 0);
+    _prevBatchDone = s.batch_done;
+    _prevTotal = s.total;
     if (someFinished) {
         window.dispatchEvent(new CustomEvent("md:task-finished"));
     }
 
-    const hasActive = tasks.length > 0;
-    if (_prevHasActive && !hasActive && !pausedAll) {
+    const hasActive = s.total > 0;
+    if (_prevHasActive && !hasActive && !s.paused_all) {
         window.dispatchEvent(new CustomEvent("md:queue-idle"));
     }
-    _prevHasActive = hasActive || pausedAll;
+    _prevHasActive = hasActive || s.paused_all;
 }
 
 // ============================================================
-// 底部下载条 + 导航失败角标（由 refreshGlobalTaskStatus 每 2 秒驱动）
+// 底部下载条 + 导航失败角标（由 refreshGlobalTaskStatus 定时驱动）
 // ============================================================
 // 下载条只在有任务时出现：左边是这一批的整体进度（已完成 / 总数），
 // 右边是正在下的歌名和失败数；进度条按整批算，当前这首的进度也折算进去
 let _prevFailedCount = null;
-function renderDlbar(tasks, pausedAll, failedCount, batch) {
+function renderDlbar(s) {
     // 第 1 步：导航上的失败角标
+    const failedCount = s.failed_count;
     const badge = document.getElementById("navFailBadge");
     const badgeNum = document.getElementById("navFailNum");
     if (badge && badgeNum) {
@@ -214,26 +226,26 @@ function renderDlbar(tasks, pausedAll, failedCount, batch) {
     const side = document.getElementById("dlbarSide");
     const prog = document.getElementById("dlbarProg");
     if (!title || !side || !prog) return;
-    if (tasks.length === 0) {
+    if (s.total === 0) {
         document.body.classList.remove("has-dlbar");
         return;
     }
 
     // 第 3 步：整批进度 = (已完成数 + 当前这首的进度) / 总数
-    const downloading = tasks.find(t => t.status === "downloading");
-    const nPaused = tasks.filter(t => t.status === "paused").length;
+    const downloading = s.downloading;
+    const nPaused = s.counts.paused;
     let songPart = 0;
     if (downloading) {
         songPart = Math.max(0, Math.min(100, downloading.progress)) / 100;
     }
-    const pct = Math.floor((batch.done + songPart) / batch.total * 100);
-    const countText = "已完成 " + batch.done + " / " + batch.total + " 首";
+    const pct = Math.floor((s.batch_done + songPart) / s.batch_total * 100);
+    const countText = "已完成 " + s.batch_done + " / " + s.batch_total + " 首";
 
     // 第 4 步：左边标题
     let titleText = "";
-    if (pausedAll) {
+    if (s.paused_all) {
         titleText = "已全部暂停 · " + countText;
-    } else if (!downloading && nPaused === tasks.length) {
+    } else if (!downloading && nPaused === s.total) {
         titleText = "已暂停 " + nPaused + " 首 · " + countText;
     } else {
         titleText = countText + " · " + pct + "%";
@@ -243,7 +255,7 @@ function renderDlbar(tasks, pausedAll, failedCount, batch) {
 
     // 第 5 步：右边是正在下的歌名（太长时省略）和失败数
     side.textContent = "";
-    if (!pausedAll && downloading) {
+    if (!s.paused_all && downloading) {
         const song = document.createElement("span");
         song.className = "app-dlbar-song";
         song.textContent = "正在下 " + downloading.song_name;
@@ -261,15 +273,23 @@ function renderDlbar(tasks, pausedAll, failedCount, batch) {
     document.body.classList.add("has-dlbar");
 }
 
+// 轮询间隔：平时 2 秒；下载页看「正在下载」时调成 1 秒，进度走得更顺
+let _statusTimer = null;
+function setTaskStatusInterval(ms) {
+    if (_statusTimer) clearInterval(_statusTimer);
+    // 页面在后台时不发无谓请求，切回前台下一轮自动恢复
+    _statusTimer = setInterval(() => {
+        if (document.hidden) return;
+        refreshGlobalTaskStatus();
+    }, ms);
+}
+window.setTaskStatusInterval = setTaskStatusInterval;
+
 // DOM 就绪后启动轮询（兼容已加载完和未加载完两种情况）
 function startGlobalStatusPolling() {
     // 立即刷新一次，让下载条尽快显示真实队列状态
     refreshGlobalTaskStatus();
-    // 每 2 秒刷新一次；页面在后台时不发无谓请求，切回前台下一轮自动恢复
-    setInterval(() => {
-        if (document.hidden) return;
-        refreshGlobalTaskStatus();
-    }, 2000);
+    setTaskStatusInterval(2000);
 }
 
 if (document.readyState === "loading") {
@@ -288,12 +308,17 @@ if (document.readyState === "loading") {
 // 用法：页面 Alpine 表达式内 `$store.modals.<id> = true/false`，
 // 页面 JS 内 `Alpine.store('modals').<id> = true/false`。
 // 多个 modal 各占一个 store key，互不干扰。
-// queue 仓库：全局任务轮询的结果（tasks 在途任务、failed 失败记录数）。
+// queue 仓库：全局任务轮询的结果（downloading 正在下的那首、counts 各状态
+// 数量、failed 失败记录数）。
 document.addEventListener("alpine:init", () => {
     if (window.Alpine && !Alpine.store("modals")) {
         Alpine.store("modals", {});
     }
-    Alpine.store("queue", { tasks: [], failed: 0 });
+    Alpine.store("queue", {
+        downloading: null,
+        counts: { pending: 0, downloading: 0, paused: 0 },
+        failed: 0,
+    });
 });
 
 // ---- 确认框 ----

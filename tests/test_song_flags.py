@@ -81,7 +81,21 @@ def test_search_active_task_beats_failed_mark(client, monkeypatch):
     resp = _search(client, ["1001"], monkeypatch)
     items = {it["id"]: it for it in resp.get_json()["data"]["items"]}
     assert items["1001"]["failed"] is False
-    assert items["1001"]["downloaded"] is True   # active 任务按已下载/下载中呈现
+    # 在队列里的歌不算已下载，用 queued 表示排队或下载中
+    assert items["1001"]["downloaded"] is False
+    assert items["1001"]["queued"] is True
+    assert items["1001"]["paused"] is False
+
+
+def test_search_marks_paused_task(client, monkeypatch):
+    _add_song("1001", "success")
+    _add_task("1001", "paused")
+
+    resp = _search(client, ["1001"], monkeypatch)
+    items = {it["id"]: it for it in resp.get_json()["data"]["items"]}
+    assert items["1001"]["paused"] is True
+    assert items["1001"]["queued"] is False
+    assert items["1001"]["downloaded"] is True   # 以前下过，这次重新下载暂停了
 
 
 def test_song_flags_refresh(client):
@@ -89,14 +103,16 @@ def test_song_flags_refresh(client):
     _add_song("1002", "failed", "试听片段")
     _add_song("1003", "failed", "无音源")
     _add_task("1003", "downloading")
+    _add_task("1004", "paused")
     _add_song("2001", "failed", "其它平台", platform="netease")   # platform 维度隔离
 
     resp = client.post("/api/discover/song-flags", json={
-        "platform": "qq", "ids": ["1001", "1002", "1003", "2001"],
+        "platform": "qq", "ids": ["1001", "1002", "1003", "1004", "2001"],
     })
     data = resp.get_json()["data"]
     assert data["downloaded_ids"] == ["1001"]
-    assert data["active_ids"] == ["1003"]
+    assert sorted(data["active_ids"]) == ["1003", "1004"]
+    assert data["paused_ids"] == ["1004"]
     assert data["failed"] == {"1002": "试听片段"}
     assert data["downloaded_qualities"] == {"1001": "exhigh"}
 

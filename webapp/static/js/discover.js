@@ -91,13 +91,17 @@ function discoverPage() {
                 const d = data.data || {};
                 const dl = new Set(d.downloaded_ids || []);
                 const act = new Set(d.active_ids || []);
+                const paused = new Set(d.paused_ids || []);
                 const failed = d.failed || {};
                 s.qualities = Object.assign({}, s.qualities, d.downloaded_qualities || {});
+                // 和后端 _mark_song_items 同口径：queued 排队或下载中，paused 已暂停，
+                // downloaded 只表示下过
                 for (const it of s.items) {
                     const sid = String(it.id);
-                    it.queued = act.has(sid);
-                    it.downloading = act.has(sid);   // 与点击后的本地标记同语义
-                    it.downloaded = dl.has(sid) || act.has(sid);
+                    it.queued = act.has(sid) && !paused.has(sid);
+                    it.paused = paused.has(sid);
+                    it.downloading = false;   // 点击后的本地标记，已由服务端状态接管
+                    it.downloaded = dl.has(sid);
                     it.failed = Boolean(failed[sid]) && !act.has(sid);
                     it.fail_msg = failed[sid] || "";
                 }
@@ -346,27 +350,20 @@ function discoverPage() {
         // ============================================================
         // 搜索结果行的状态（模板据此决定右边显示什么）
         // ============================================================
-        // 这首歌在下载队列里的任务（没有则为 null）
-        rowTask(s) {
-            const sid = String(s.id);
-            const tasks = this.$store.queue.tasks;
-            for (const t of tasks) {
-                if (String(t.song_id) === sid && t.platform === this.platform) return t;
-            }
-            return null;
+        // 这首歌是不是正在下的那首（全站轮询只带回正在下的一首，见 app.js）
+        rowIsDownloading(s) {
+            const cur = this.$store.queue.downloading;
+            return Boolean(cur) && String(cur.song_id) === String(s.id) && cur.platform === this.platform;
         },
 
         // busy 请求中 / downloading 下载中 / pending 排队中 / paused 已暂停 /
         // failed 失败 / done 已下载 / none 还没下载
+        // 排队中、已暂停来自查本地库的标记（queued/paused），有任务离开队列时
+        // 由 _onQueueIdle 刷新；刚点完下载的那一两秒用本地标记 downloading
         rowState(s) {
             if (s.busy) return "busy";
-            const task = this.rowTask(s);
-            if (task) {
-                if (task.status === "downloading") return "downloading";
-                if (task.status === "paused") return "paused";
-                return "pending";
-            }
-            // 刚点完下载、轮询还没带回任务的那一两秒
+            if (this.rowIsDownloading(s)) return "downloading";
+            if (s.paused) return "paused";
             if (s.downloading || s.queued) return "pending";
             if (s.failed) return "failed";
             if (s.downloaded) return "done";
@@ -374,9 +371,8 @@ function discoverPage() {
         },
 
         rowPct(s) {
-            const task = this.rowTask(s);
-            if (!task) return 0;
-            return Math.max(0, Math.min(100, task.progress || 0));
+            if (!this.rowIsDownloading(s)) return 0;
+            return Math.max(0, Math.min(100, this.$store.queue.downloading.progress));
         },
 
         // 专辑行第二行：歌手 · N 首 · 发行日期
@@ -417,7 +413,6 @@ function discoverPage() {
                     }),
                 });
                 showToast(data.msg, "下载");
-                s.downloaded = true;
                 s.downloading = true;
                 // 快速失败兜底：状态栏 2s 轮询可能整段错过短命任务
                 // （入队后秒失败，队列从未在采样点呈活跃态），延迟单次
@@ -450,11 +445,17 @@ function discoverPage() {
                         offset: (this.search.page - 1) * this.search.limit,
                         platform: this.platform,
                     }),
+                    // 一整页逐首入队，歌多时 15 秒不够：放宽到 3 分钟
+                    timeout: 180000,
                 });
                 showToast(data.msg, "下载结果");
                 await this.loadSearch();    // 下载后刷新当前页已下载状态
             } catch (e) {
-                showToast(e.message, "错误");
+                if (isTimeoutError(e)) {
+                    showToast("仍在后台加入下载队列，稍后刷新看结果", "下载中");
+                } else {
+                    showToast(e.message, "错误");
+                }
             } finally {
                 this.allBusy = false;
             }
@@ -475,11 +476,19 @@ function discoverPage() {
                     body: JSON.stringify({
                         album_id: String(a.id), album_name: a.name, platform: this.platform,
                     }),
+                    // 先拉整张专辑曲目再逐首入队，大专辑 15 秒不够：放宽到 3 分钟
+                    timeout: 180000,
                 });
                 showToast(data.msg, "专辑下载");
                 a.queued = true;
             } catch (e) {
-                showToast(e.message, "错误");
+                if (isTimeoutError(e)) {
+                    // 等太久不等于失败：服务端还在入队，按已加入处理
+                    showToast("仍在后台加入下载队列，稍后刷新看结果", "下载中");
+                    a.queued = true;
+                } else {
+                    showToast(e.message, "错误");
+                }
             } finally {
                 a.busy = false;
             }
@@ -570,10 +579,16 @@ function discoverPage() {
             if (this.syncing) return;
             this.syncing = true;
             try {
-                const data = await api("/api/sync-all", { method: "POST" });
+                // 同步全部是一个歌单接一个歌单地拉，15 秒不够：放宽到 3 分钟；
+                // 页面不等了服务端也会继续同步
+                const data = await api("/api/sync-all", { method: "POST", timeout: 180000 });
                 showToast(data.msg, "同步结果", "success");
             } catch (e) {
-                showToast(e.message, "错误", "error");
+                if (isTimeoutError(e)) {
+                    showToast("同步仍在后台进行，稍后刷新看结果", "同步中");
+                } else {
+                    showToast(e.message, "错误", "error");
+                }
             } finally {
                 this.syncing = false;
             }

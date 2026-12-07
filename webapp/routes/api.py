@@ -1922,21 +1922,23 @@ def _song_flags(ids: list[str], platform: str) -> dict:
     Returns:
         downloaded_ids        success 歌曲列表
         active_ids            在途任务（pending/downloading/paused）歌曲列表
+        paused_ids            在途任务里已暂停的歌曲列表（active_ids 的子集）
         failed                {song_id: 失败原因}（仅 failed 记录；在途优先，不算失败）
         downloaded_qualities  {song_id: 档位}（空档位不入映射，前端省略展示）
     """
     if not ids:
-        return {"downloaded_ids": [], "active_ids": [], "failed": {},
+        return {"downloaded_ids": [], "active_ids": [], "paused_ids": [], "failed": {},
                 "downloaded_qualities": {}}
     with db.session.no_autoflush:
         rows = db.session.query(Song.id, Song.quality).filter(
             Song.id.in_(ids), Song.platform == platform, Song.status == "success"
         ).all()
-        active_ids = [r[0] for r in db.session.query(DownloadTask.song_id).filter(
+        active_rows = db.session.query(DownloadTask.song_id, DownloadTask.status).filter(
             DownloadTask.song_id.in_(ids),
             DownloadTask.platform == platform,
             DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-        ).all()]
+        ).all()
+        active_ids = [r[0] for r in active_rows]
         active = set(active_ids)
         failed_rows = db.session.query(Song.id, Song.error_msg).filter(
             Song.id.in_(ids), Song.platform == platform, Song.status == "failed"
@@ -1944,6 +1946,7 @@ def _song_flags(ids: list[str], platform: str) -> dict:
     return {
         "downloaded_ids": [r[0] for r in rows],
         "active_ids": active_ids,
+        "paused_ids": [r[0] for r in active_rows if r[1] == "paused"],
         "failed": {r[0]: (r[1] or "") for r in failed_rows if r[0] not in active},
         "downloaded_qualities": {r[0]: r[1] for r in rows if r[1]},
     }
@@ -2023,11 +2026,14 @@ def _mark_song_items(items: list[dict], platform: str) -> tuple[list[dict], dict
 
     song_id 统一 str + platform 维度查询。
     Returns:
-        (带 downloaded/failed/fail_msg 字段的新行列表, downloaded_qualities)
+        (带 downloaded/queued/paused/failed/fail_msg 字段的新行列表, downloaded_qualities)
+        downloaded 只表示下过（success）；在下载队列里的看 queued（排队或下载中）
+        和 paused（已暂停）。页面不用再拿全部任务比对就能显示排队中/已暂停
     """
     flags = _song_flags([str(t["id"]) for t in items if t.get("id")], platform)
     success_ids = set(flags["downloaded_ids"])
-    active_ids = set(flags["active_ids"])
+    paused_ids = set(flags["paused_ids"])
+    queued_ids = set(flags["active_ids"]) - paused_ids
     failed_map = flags["failed"]
 
     result_items = []
@@ -2035,7 +2041,9 @@ def _mark_song_items(items: list[dict], platform: str) -> tuple[list[dict], dict
         t2 = dict(t)
         # 统一 str 化后比较：网易云 search_songs 返回 int id，不 str 化会恒 False
         sid_str = str(t.get("id"))
-        t2["downloaded"] = sid_str in success_ids or sid_str in active_ids
+        t2["downloaded"] = sid_str in success_ids
+        t2["queued"] = sid_str in queued_ids
+        t2["paused"] = sid_str in paused_ids
         t2["failed"] = sid_str in failed_map
         t2["fail_msg"] = failed_map.get(sid_str, "")
         result_items.append(t2)
@@ -2099,6 +2107,7 @@ def discover_song_flags():
     返回 data：
         downloaded_ids   success 歌曲列表
         active_ids       在途任务（pending/downloading/paused）歌曲列表
+        paused_ids       其中已暂停的歌曲列表
         failed           {song_id: 失败原因}（仅 failed 记录）
         downloaded_qualities  {song_id: 档位}（确认框文案用）
     """

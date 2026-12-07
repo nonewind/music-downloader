@@ -96,10 +96,16 @@ function playlistsPage() {
             if (this.syncBusy.has(key)) return;
             this.syncBusy = new Set([...this.syncBusy, key]);
             try {
-                const data = await api(`/api/sync/${p.id}`, { method: "POST" });
+                // 同步要分页拉上游歌单，大歌单 15 秒不够：放宽到 3 分钟。
+                // 页面不等了服务端也会继续同步，超时只提示稍后看结果
+                const data = await api(`/api/sync/${p.id}`, { method: "POST", timeout: 180000 });
                 showToast(data.msg, "同步结果");
             } catch (e) {
-                showToast(e.message, "错误");
+                if (isTimeoutError(e)) {
+                    showToast("同步仍在后台进行，稍后刷新看结果", "同步中");
+                } else {
+                    showToast(e.message, "错误");
+                }
             } finally {
                 const next = new Set(this.syncBusy);
                 next.delete(key);

@@ -48,9 +48,9 @@
         <h1 class="page-title">下载</h1>
         <div class="page-actions">
             {{ ui.btn('暂停全部', 'secondary', size='sm', icon='pause-fill',
-                      attrs={'x-show': "tab === 'run' && tasks.length", ':disabled': '!canPauseAll || allOpsBusy', '@click': 'pauseAll()'}) }}
+                      attrs={'x-show': "tab === 'run' && taskTotal", ':disabled': '!canPauseAll || allOpsBusy', '@click': 'pauseAll()'}) }}
             {{ ui.btn('继续全部', 'secondary', size='sm', icon='play-fill',
-                      attrs={'x-show': "tab === 'run' && tasks.length", ':disabled': '!canResumeAll || allOpsBusy', '@click': 'resumeAll()'}) }}
+                      attrs={'x-show': "tab === 'run' && taskTotal", ':disabled': '!canResumeAll || allOpsBusy', '@click': 'resumeAll()'}) }}
             {{ ui.btn('音质升级', 'secondary', size='sm', icon='graph-up-arrow',
                       attrs={'x-show': "tab === 'his'", '@click': 'openUpgrade()'}) }}
         </div>
@@ -60,7 +60,7 @@
     <div class="chips hist-tabs" role="tablist" aria-label="下载页">
         <button type="button" class="chip" role="tab" :class="{ active: tab === 'run' }"
                 :aria-selected="tab === 'run' ? 'true' : 'false'" @click="tab = 'run'">
-            正在下载 <span class="ui-mono" x-text="tasks.length"></span>
+            正在下载 <span class="ui-mono" x-text="taskTotal"></span>
         </button>
         <button type="button" class="chip" role="tab" :class="{ active: tab === 'his' }"
                 :aria-selected="tab === 'his' ? 'true' : 'false'" @click="tab = 'his'">
@@ -71,7 +71,7 @@
 
     <!-- 3. 正在下载 -->
     <section x-show="tab === 'run'">
-        <div class="hist-sum" x-show="tasks.length">
+        <div class="hist-sum" x-show="taskTotal">
             <span>下载中 <b x-text="countStatus('downloading')"></b></span>
             <span>等待中 <b x-text="countStatus('pending')"></b></span>
             <span>已暂停 <b x-text="countStatus('paused')"></b></span>
@@ -127,7 +127,16 @@
                 </div>
             </template>
         </div>
-        <div x-show="!tasks.length">
+        {# 任务多时分页（每页 50 首），和下载记录同一个分页组件 #}
+        <ul class="ui-pagination" x-show="taskPages > 1">
+            <template x-for="(it, idx) in taskPagerItems" :key="idx">
+                <li :class="{ active: it.type === 'num' && it.p === taskPage,
+                              disabled: it.type === 'gap' || (it.type === 'prev' && taskPage <= 1) || (it.type === 'next' && taskPage >= taskPages) }">
+                    <a class="ui-page-btn" href="#" x-text="it.label" @click.prevent="gotoTaskPage(it)"></a>
+                </li>
+            </template>
+        </ul>
+        <div x-show="!taskTotal">
             {{ ui.empty('download', '没有正在下载的歌') }}
         </div>
     </section>
