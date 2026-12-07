@@ -129,7 +129,7 @@ def test_every_tool_maps_to_existing_api(make_app):
     """每个工具翻译出的路径都能匹配到 /api 里的接口"""
     from routes.mcp import TOOLS, _tool_request
     app = make_app()
-    sample = {"keyword": "k", "song_id": "1", "album_id": "1", "source": "x",
+    sample = {"keyword": "k", "platform": "netease", "song_id": "1", "album_id": "1", "source": "x",
               "task_id": 1, "action": "pause", "account_id": 1, "playlist_id": 1, "dir": "a/b"}
     adapter = app.url_map.bind("localhost")
     for t in TOOLS:
@@ -190,7 +190,7 @@ def test_download_song_forwards_args(make_app, monkeypatch):
 
     def fake_download(song_id, name, artists, fee, platform="netease", force=False):
         seen.update(song_id=song_id, name=name, artists=artists, fee=fee, platform=platform, force=force)
-        return True
+        return 7
 
     monkeypatch.setattr(app.config["TASK_MANAGER"], "download_single_song", fake_download)
     result, data = _call(c, "download_song", {"song_id": "003rJSwm3TechU", "name": "晴天",
@@ -198,6 +198,93 @@ def test_download_song_forwards_args(make_app, monkeypatch):
     assert result["isError"] is False
     assert seen == {"song_id": "003rJSwm3TechU", "name": "晴天", "artists": "周杰伦",
                     "fee": 0, "platform": "qq", "force": False}
+    assert data["data"]["task_id"] == 7
+
+
+class _FakeClient:
+    """假的平台：搜索按平台回一首歌，详情回固定歌名"""
+
+    def __init__(self, platform, fail=False):
+        self.platform = platform
+        self.fail = fail
+
+    def search_songs(self, keyword, limit=20, offset=0):
+        if self.fail:
+            raise RuntimeError("接口程序没启动")
+        return {"items": [{"id": f"{self.platform}-1", "name": keyword, "artists": "人"}], "total": 1}
+
+    def get_song_detail(self, ids):
+        return [{"title": "晴天", "artist": "周杰伦", "album": "叶惠美"}]
+
+
+def _fake_clients(monkeypatch, failing=()):
+    import routes.api as api_module
+    monkeypatch.setattr(api_module, "_get_client",
+                        lambda platform="netease": _FakeClient(platform, platform in failing))
+
+
+def test_search_without_platform_searches_all(make_app, monkeypatch):
+    c = make_app().test_client()
+    _fake_clients(monkeypatch, failing=("kugou",))
+    result, data = _call(c, "search_songs", {"keyword": "晴天", "artist": "周杰伦"})
+    assert result["isError"] is False
+    items = data["data"]["items"]
+    assert [(i["platform"], i["id"]) for i in items] == [("netease", "netease-1"), ("qq", "qq-1")]
+    assert items[0]["name"] == "晴天 周杰伦"      # 歌手拼进关键词
+    assert data["data"]["errors"] == {"kugou": "接口程序没启动"}
+
+
+def test_search_all_platforms_failed(make_app, monkeypatch):
+    c = make_app().test_client()
+    _fake_clients(monkeypatch, failing=("netease", "qq", "kugou"))
+    result, data = _call(c, "search_songs", {"keyword": "晴天"})
+    assert result["isError"] is True
+    assert set(data["errors"]) == {"netease", "qq", "kugou"}
+
+
+def test_parse_link_song_does_not_download(make_app, monkeypatch):
+    app = make_app()
+    c = app.test_client()
+    _fake_clients(monkeypatch)
+    result, data = _call(c, "parse_link", {"source": "分享 https://music.163.com/song?id=186016 来自网易云"})
+    assert result["isError"] is False
+    assert data["data"] == {"platform": "netease", "kind": "song", "id": "186016",
+                            "name": "晴天", "artists": "周杰伦", "album": "叶惠美"}
+    assert DownloadTask.query.count() == 0
+
+
+def test_parse_link_album_is_not_song(make_app, monkeypatch):
+    c = make_app().test_client()
+    _fake_clients(monkeypatch)
+    result, data = _call(c, "parse_link", {"source": "https://music.163.com/album?id=18905"})
+    assert result["isError"] is False
+    assert data["data"] == {"platform": "netease", "kind": "album", "id": "18905"}
+    assert "不是单曲" in data["msg"]
+
+
+def test_parse_link_unknown_site(make_app):
+    c = make_app().test_client()
+    result, data = _call(c, "parse_link", {"source": "https://example.com/song/1"})
+    assert result["isError"] is True
+    assert "认不出" in data["msg"]
+
+
+def test_download_song_without_name_then_get_task(make_app, monkeypatch):
+    c = make_app().test_client()
+    _fake_clients(monkeypatch)
+    result, data = _call(c, "download_song", {"song_id": "186016", "platform": "netease"})
+    assert result["isError"] is False
+    task_id = data["data"]["task_id"]
+    task = db.session.get(DownloadTask, task_id)
+    assert (task.song_name, task.artists) == ("晴天", "周杰伦")   # 没给歌名时自动查
+
+    result, data = _call(c, "get_task", {"task_id": task_id})
+    assert result["isError"] is False
+    assert data["data"]["status"] == "pending"
+    assert data["data"]["song_name"] == "晴天"
+
+    result, data = _call(c, "get_task", {"task_id": 9999})
+    assert result["isError"] is True
 
 
 def test_list_history_passes_query(make_app):

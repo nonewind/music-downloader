@@ -46,14 +46,18 @@ _PLATFORM_PROP = {
 TOOLS = [
     {
         "name": "search_songs",
-        "description": "按歌名、歌手或专辑名搜索。type=song 搜单曲，type=album 搜专辑。"
-                       "结果里 downloaded 表示已经下过；单曲的 id 用于 download_song，专辑的 id 用于 download_album。",
+        "description": "按歌名、歌手或专辑名搜索，只搜不下载。type=song 搜单曲，type=album 搜专辑。"
+                       "不传 platform 时三个平台一起搜，每条结果带 platform。"
+                       "结果里 downloaded 表示已经下过，queued 在下载队列里，paused 已暂停；"
+                       "单曲的 id 用于 download_song，专辑的 id 用于 download_album。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "keyword": {"type": "string", "description": "搜索关键词"},
+                "keyword": {"type": "string", "description": "搜索关键词（歌名或专辑名）"},
+                "artist": {"type": "string", "description": "歌手，可选，用来缩小范围"},
                 "type": {"type": "string", "enum": ["song", "album"], "description": "默认 song"},
-                "platform": _PLATFORM_PROP,
+                "platform": {**_PLATFORM_PROP,
+                             "description": "平台：netease 网易云 / qq QQ音乐 / kugou 酷狗音乐；不传就三个平台一起搜"},
                 "limit": {"type": "integer", "description": "每页条数，1-100，默认 20"},
                 "offset": {"type": "integer", "description": "跳过前几条，用于翻页，默认 0"},
             },
@@ -62,12 +66,14 @@ TOOLS = [
     },
     {
         "name": "download_song",
-        "description": "下载一首歌，加入下载队列。song_id 来自 search_songs 的结果。",
+        "description": "下载一首歌，加入下载队列，用设置好的账号、音质和下载目录。"
+                       "song_id 来自 search_songs 或 parse_link 的结果，platform 要和结果里的一致。"
+                       "返回的 task_id 用于 get_task 查进度和结果。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "song_id": {"type": "string", "description": "歌曲 ID"},
-                "name": {"type": "string", "description": "歌名"},
+                "name": {"type": "string", "description": "歌名；不传时按 song_id 自动查"},
                 "artists": {"type": "string", "description": "歌手"},
                 "fee": {"type": "integer", "description": "search_songs 结果里的 fee，原样传回"},
                 "platform": _PLATFORM_PROP,
@@ -90,6 +96,17 @@ TOOLS = [
         },
     },
     {
+        "name": "parse_link",
+        "description": "只认链接，不下载：认出平台和类型（单曲 song / 专辑 album / 歌单 playlist），"
+                       "单曲还返回歌名、歌手、专辑。可以传手机上复制的分享文案或分享短链。"
+                       "认出是单曲后用 download_song 下载（song_id 填结果里的 id）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"source": {"type": "string", "description": "链接或分享文案"}},
+            "required": ["source"],
+        },
+    },
+    {
         "name": "add_link",
         "description": "用链接添加：单曲、专辑链接直接下载；歌单链接加入关注并同步。"
                        "可以直接传手机上复制的分享文案或分享短链，平台按链接自动识别。",
@@ -104,9 +121,24 @@ TOOLS = [
         },
     },
     {
+        "name": "get_task",
+        "description": "查一个下载任务：status 为 pending 等待中 / downloading 下载中（progress 是百分比）/ "
+                       "paused 已暂停 / done 下好了（file_path 是文件位置）/ failed 失败（error_msg 是原因）/ "
+                       "skipped 跳过（已有同等或更好的文件）。task_id 是 download_song 返回的 task_id。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "integer", "description": "任务 id"}},
+            "required": ["task_id"],
+        },
+    },
+    {
         "name": "list_downloading",
-        "description": "看正在下载和等待中的歌、整批进度、失败记录数。每首歌的 pk 用于 control_task。",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": "看正在下载和等待中的歌（按下载顺序，每页 50 首）、各状态数量、整批进度、失败记录数。"
+                       "每首歌的 pk 用于 control_task 和 get_task。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"page": {"type": "integer", "description": "第几页，默认 1"}},
+        },
     },
     {
         "name": "control_task",
@@ -205,16 +237,16 @@ USAGE_GUIDE = """\
 这是一台家用音乐下载器，能从网易云、QQ音乐、酷狗音乐下载歌曲，下好的歌自动整理进音乐库。
 
 常见做法：
-1. 下载一首歌：先 search_songs 搜，挑出用户要的那首（核对歌名和歌手），再 download_song：结果里的 id 填 song_id，name、artists、fee 原样传，平台和搜索时一致。downloaded 为 true 表示已经下过，除非用户要求重下，否则告诉用户已有即可。
+1. 下载一首歌：先 search_songs 搜，挑出用户要的那首（核对歌名和歌手），再 download_song：结果里的 id 填 song_id，name、artists、fee、platform 原样传。downloaded 为 true 表示已经下过，除非用户要求重下，否则告诉用户已有即可；queued 为 true 表示已经在下载队列里。
 2. 下载整张专辑：search_songs 时传 type=album，找到专辑后 download_album。
-3. 用户给的是链接或分享文案：直接 add_link，不用先搜。
-4. 看下载进度：list_downloading。要让某首先下、暂停或继续，用 control_task，task_id 填那首歌的 pk。
+3. 用户给的是链接或分享文案：想先确认是哪首歌就用 parse_link，确认后 download_song；用户直接说下载就用 add_link（单曲、专辑直接下载，歌单会加入关注）。
+4. 看下载进度：download_song 返回 task_id，用 get_task 查这首的进度、结果和失败原因；list_downloading 看整个队列。要让某首先下、暂停或继续，用 control_task，task_id 填那首歌的 pk。
 5. 下载失败：list_history 传 status=failed，error_msg 是失败原因，先把原因告诉用户；能重试的用 retry_failed。
 6. 账号：list_accounts 看会员和额度；它不代表账号现在还能用，要确认就用 test_account 实测。账号失效需要用户自己在网页的设置页重新登录。
 7. 歌单：list_playlists 看已关注的歌单，sync_playlist 立即同步。
 8. 音乐库：library_artists 看有哪些歌手和专辑，library_album 看一张专辑里的歌。
 
-平台：用户说 QQ 音乐用 qq，说酷狗用 kugou，没说就用 netease。
+平台：用户说 QQ 音乐用 qq，说酷狗用 kugou；没说平台时 search_songs 不传 platform，三个平台一起搜，下载时用结果里的 platform。
 
 做不到的事：删歌、移动文件、改专辑信息、改设置、加或改账号。用户要做这些时，请用户到网页上操作。
 
@@ -239,22 +271,21 @@ def _int_arg(args: dict, key: str) -> int:
 def _tool_request(name: str, args: dict) -> tuple[str, str, dict | None, dict | None]:
     """工具名 + 参数 → 要调用的现有接口：(方法, 路径, JSON 请求体, 查询参数)"""
     if name == "search_songs":
-        body = {
-            "keyword": args["keyword"],
-            "type": args.get("type", "song"),
-            "platform": args.get("platform", "netease"),
-            "limit": args.get("limit", 20),
-            "offset": args.get("offset", 0),
-        }
-        return "POST", "/api/discover/search", body, None
+        # 不传平台时由 _search_all_platforms 分别调用，这里只处理单个平台
+        return "POST", "/api/discover/search", _search_body(args, args["platform"]), None
     elif name == "download_song":
         return "POST", "/api/discover/download-song", args, None
     elif name == "download_album":
         return "POST", "/api/discover/album-download", args, None
+    elif name == "parse_link":
+        return "POST", "/api/link/parse", args, None
     elif name == "add_link":
         return "POST", "/api/link", args, None
+    elif name == "get_task":
+        task_id = _int_arg(args, "task_id")
+        return "GET", f"/api/tasks/{task_id}", None, None
     elif name == "list_downloading":
-        return "GET", "/api/tasks", None, None
+        return "GET", "/api/tasks", None, args
     elif name == "control_task":
         task_id = _int_arg(args, "task_id")
         action = args["action"]
@@ -282,6 +313,41 @@ def _tool_request(name: str, args: dict) -> tuple[str, str, dict | None, dict | 
     raise KeyError(name)
 
 
+def _search_body(args: dict, platform: str) -> dict:
+    """search_songs 参数 → /api/discover/search 请求体（给了歌手就拼进关键词）"""
+    keyword = args["keyword"]
+    if args.get("artist"):
+        keyword = f"{keyword} {args['artist']}"
+    return {
+        "keyword": keyword,
+        "type": args.get("type", "song"),
+        "platform": platform,
+        "limit": args.get("limit", 20),
+        "offset": args.get("offset", 0),
+    }
+
+
+def _search_all_platforms(args: dict) -> tuple[bool, dict]:
+    """三个平台一起搜：结果合在一起，每条标上平台；某个平台搜不了写进 errors
+
+    Returns:
+        (是否全部失败, 返回给 AI 的内容)
+    """
+    items = []
+    errors = {}
+    for platform in PLATFORMS:
+        status, data = _call_api("POST", "/api/discover/search", _search_body(args, platform), None)
+        if status >= 400 or data["code"] != 0:
+            errors[platform] = data["msg"]
+            continue
+        for item in data["data"]["items"]:
+            items.append({"platform": platform, **item})
+    result = {"code": 0, "data": {"items": items, "errors": errors}}
+    if len(errors) == len(PLATFORMS):
+        result = {"code": 1, "msg": "三个平台都搜索失败", "errors": errors}
+    return len(errors) == len(PLATFORMS), result
+
+
 def _call_api(method: str, path: str, body: dict | None, query: dict | None) -> tuple[int, dict]:
     """在本进程里直接调用现有 /api 接口函数，返回 (HTTP 状态码, JSON)"""
     # 步骤 1：按路径找到接口函数和路径参数（如 /api/tasks/3/pause 的 pk=3）
@@ -303,14 +369,20 @@ def _call_tool(name: str, args: dict) -> dict:
     if missing:
         return _tool_text("缺少参数: " + ", ".join(missing), is_error=True)
 
-    # 步骤 2：翻译成现有接口并调用
+    # 步骤 2：没给平台的搜索三个平台都搜一遍
+    if name == "search_songs" and not args.get("platform"):
+        failed, data = _search_all_platforms(args)
+        logger.info("MCP 工具 search_songs -> 三个平台 (%s)", "失败" if failed else "成功")
+        return _tool_text(json.dumps(data, ensure_ascii=False), is_error=failed)
+
+    # 步骤 3：翻译成现有接口并调用
     try:
         method, path, body, query = _tool_request(name, args)
     except ToolArgError as e:
         return _tool_text(str(e), is_error=True)
     status, data = _call_api(method, path, body, query)
 
-    # 步骤 3：接口的 code 非 0 或 HTTP 出错都算工具失败，原样把返回给 AI 看
+    # 步骤 4：接口的 code 非 0 或 HTTP 出错都算工具失败，原样把返回给 AI 看
     failed = status >= 400 or data["code"] != 0
     logger.info("MCP 工具 %s -> %s %s (%s)", name, method, path, "失败" if failed else "成功")
     return _tool_text(json.dumps(data, ensure_ascii=False), is_error=failed)

@@ -176,7 +176,8 @@ class _StubTM:
 
     def download_single_song(self, song_id, name, artists, fee=0, platform="netease", force=False):
         self.songs.append((song_id, name, artists, fee, platform))
-        return self.song_ok
+        # 入队成功回任务 pk，已下载或在下载中回 None
+        return 1 if self.song_ok else None
 
 
 class _StubClient:
@@ -189,7 +190,7 @@ class _StubClient:
 
     def get_song_detail(self, song_ids):
         self.detail_asked.append(song_ids)
-        return [{"title": self.title, "artist": self.artist}]
+        return [{"title": self.title, "artist": self.artist, "album": ""}]
 
     def get_playlist_detail(self, playlist_id, limit=200):
         self.playlist_asked.append(playlist_id)

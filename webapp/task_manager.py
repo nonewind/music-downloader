@@ -1322,7 +1322,7 @@ class TaskManager:
         return result
 
     def download_single_song(self, song_id: str, name: str, artists: str, fee: int = 0,
-                             platform: str = "netease", force: bool = False) -> bool:
+                             platform: str = "netease", force: bool = False) -> int | None:
         """下载单首歌曲（用户主动选择，不应用排除过滤）
 
         Args:
@@ -1335,7 +1335,7 @@ class TaskManager:
                 活跃任务仍拦截，防止重复入队）
 
         Returns:
-            True=已入队，False=已下载（force=False 时）或正在下载中
+            入队任务的 pk（MCP 用它查进度）；已下载（force=False 时）或正在下载中返回 None
         """
         # 白名单收敛（防御绕过路由直达本方法的调用方）：脏平台值不落库
         platform = platform or "netease"
@@ -1348,9 +1348,9 @@ class TaskManager:
             if not force:
                 existing = _find_delivered_song(song_id, platform)
                 if existing:
-                    return False
+                    return None
             if _active_task_exists(song_id, platform):
-                return False
+                return None
             task = DownloadTask(
                 platform=platform,
                 song_id=song_id,
@@ -1364,8 +1364,9 @@ class TaskManager:
             db.session.add(task)
             db.session.commit()
             self._task_queue.put(task.pk)
+            task_pk = task.pk
         logger.info("单首下载入队: %s - %s (id=%s)", artists, name, song_id)
-        return True
+        return task_pk
 
     def enqueue_upgrades(self, song_ids: list[str], platform: str = "netease") -> dict:
         """批量提交音质升级任务（UPG-03）

@@ -453,6 +453,88 @@ def _follow_link(url: str, platform: str) -> tuple[str, str, str] | None:
     return None
 
 
+class LinkError(Exception):
+    """链接认不出或打不开（原因给用户看）"""
+
+
+def _resolve_link(url: str) -> tuple[str, str, str, str]:
+    """认一个链接：平台 + 类型 + ID
+
+    Returns:
+        (平台, 类型 "song" / "album" / "playlist", ID, 认出时的链接)；
+        短链跟随后仍认不出类型时类型为 "playlist"、ID 为空（交给歌单解析）
+    Raises:
+        LinkError: 不是三个平台的链接，或短链打不开
+    """
+    # 第一步：按域名认平台
+    platform = _link_platform(url)
+    if platform is None:
+        raise LinkError("认不出这个链接，支持网易云、QQ音乐、酷狗的链接")
+
+    # 第二步：认链接类型；认不出就当短链跟随跳转再认
+    found = _parse_link(platform, url)
+    if found:
+        kind, item_id = found
+        return platform, kind, item_id, url
+    try:
+        followed = _follow_link(url, platform)
+    except requests.RequestException as e:
+        raise LinkError(f"短链打开失败: {e}") from e
+    if followed:
+        kind, item_id, link = followed
+        return platform, kind, item_id, link
+    return platform, "playlist", "", url
+
+
+def _song_title_artist(platform: str, song_id: str) -> tuple[str, str, str]:
+    """取一首歌的（歌名, 歌手, 专辑）；没找到抛 LinkError"""
+    try:
+        details = _get_client(platform).get_song_detail([song_id])
+    except Exception as e:
+        raise LinkError(f"获取歌曲信息失败: {e}") from e
+    meta = details[0]
+    if not meta["title"]:
+        raise LinkError("没找到这首歌，请检查链接或歌曲 ID")
+    return meta["title"], meta["artist"], meta["album"]
+
+
+@api_bp.route("/link/parse", methods=["POST"])
+def parse_link():
+    """只认链接、不下载：给 MCP 用，AI 先看清是哪首歌再决定下不下
+
+    请求体：{"source": 链接或分享文案}
+    返回 data：{"platform", "kind": song/album/playlist, "id"}，
+        单曲另带 name / artists / album；不是单曲时 msg 说明
+    """
+    data = _json_body()
+    source = str(data.get("source") or "").strip()
+    # 第一步：取文字里的第一个链接
+    m = re.search(r"https?://[^\s\"'<>]+", source)
+    if not m:
+        return jsonify({"code": 1, "msg": "没找到链接，请给歌曲的分享链接或分享文案"})
+
+    # 第二步：认平台和类型
+    try:
+        platform, kind, item_id, source_link = _resolve_link(m.group(0))
+    except LinkError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    if not item_id:
+        return jsonify({"code": 1, "msg": "认不出这个链接是单曲、专辑还是歌单"})
+    info = {"platform": platform, "kind": kind, "id": item_id}
+
+    # 第三步：单曲查歌名歌手；专辑和歌单只说明类型，不做任何操作
+    if kind != "song":
+        what = "专辑" if kind == "album" else "歌单"
+        return jsonify({"code": 0, "data": info,
+                        "msg": f"这是{what}链接，不是单曲。要下载整张专辑或关注歌单请用「用链接添加」"})
+    try:
+        name, artists, album = _song_title_artist(platform, item_id)
+    except LinkError as e:
+        return jsonify({"code": 1, "msg": str(e)})
+    info.update(name=name, artists=artists, album=album)
+    return jsonify({"code": 0, "data": info, "msg": f"单曲：{artists} - {name}"})
+
+
 @api_bp.route("/link", methods=["POST"])
 def add_by_link():
     """用链接添加：单曲 / 专辑链接直接下载，歌单链接走关注
@@ -479,31 +561,17 @@ def add_by_link():
         return _add_playlist(source, pl_type, limit, platform)
     url = m.group(0)
 
-    # 第二步：按域名认平台（链接的平台优先于下拉框）
-    platform = _link_platform(url)
-    if platform is None:
-        return jsonify({"code": 1, "msg": "认不出这个链接，支持网易云、QQ音乐、酷狗的链接"})
-
-    # 第三步：认链接类型；认不出就当短链跟随跳转再认
-    found = _parse_link(platform, url)
-    if found:
-        kind, item_id = found
-        link = url
-    else:
-        try:
-            followed = _follow_link(url, platform)
-        except requests.RequestException as e:
-            return jsonify({"code": 1, "msg": f"短链打开失败: {e}"})
-        if followed:
-            kind, item_id, link = followed
-        else:
-            # 都认不出：按原来的歌单解析走（保留原有能识别的歌单写法）
-            kind, item_id, link = "playlist", "", source
+    # 第二、三步：认平台和类型（链接的平台优先于下拉框）
+    try:
+        platform, kind, item_id, link = _resolve_link(url)
+    except LinkError as e:
+        return jsonify({"code": 1, "msg": str(e)})
     logger.info("用链接添加: 平台 %s 类型 %s ID %s", platform, kind, item_id)
 
     # 第四步：按类型交给已有的路径
     if kind == "playlist":
-        return _add_playlist(link, pl_type, limit, platform)
+        # 认不出类型（ID 为空）时用原文走歌单解析，保留原有能识别的歌单写法
+        return _add_playlist(link if item_id else source, pl_type, limit, platform)
 
     tm = _get_task_manager()
     if kind == "album":
@@ -519,17 +587,14 @@ def add_by_link():
 
     # 单曲：先取歌名歌手（任务记录与下载页展示用），取不到就是链接或接口有问题
     try:
-        details = _get_client(platform).get_song_detail([item_id])
-    except Exception as e:
-        return jsonify({"code": 1, "msg": f"获取歌曲信息失败: {e}"})
-    meta = details[0]
-    if not meta["title"]:
-        return jsonify({"code": 1, "msg": "没找到这首歌，请检查链接"})
+        name, artists, _ = _song_title_artist(platform, item_id)
+    except LinkError as e:
+        return jsonify({"code": 1, "msg": str(e)})
     # fee 未知按 VIP 传（与音质升级同一约定：VIP 账号能下免费歌，反之不行）
-    ok = tm.download_single_song(item_id, meta["title"], meta["artist"], 1, platform=platform)
-    if not ok:
-        return jsonify({"code": 1, "msg": f"「{meta['title']}」已下载或正在下载中"})
-    return jsonify({"code": 0, "msg": f"已加入下载队列: {meta['title']}"})
+    task_id = tm.download_single_song(item_id, name, artists, 1, platform=platform)
+    if task_id is None:
+        return jsonify({"code": 1, "msg": f"「{name}」已下载或正在下载中"})
+    return jsonify({"code": 0, "data": {"task_id": task_id}, "msg": f"已加入下载队列: {name}"})
 
 
 @api_bp.route("/playlists/<int:pid>", methods=["PUT"])
@@ -1065,6 +1130,19 @@ def get_tasks_status():
     """在途任务汇总（全站轮询用，返回内容和任务数量无关）"""
     tm = _get_task_manager()
     return jsonify({"code": 0, **tm.get_task_summary()})
+
+
+@api_bp.route("/tasks/<int:pk>")
+def get_task(pk: int):
+    """查一个任务的状态、进度和结果（MCP 拿下载时返回的 task_id 来查）
+
+    status：pending 等待中 / downloading 下载中 / paused 已暂停 /
+            done 下好了 / failed 失败（error_msg 是原因）/ skipped 跳过
+    """
+    task = db.session.get(DownloadTask, pk)
+    if not task:
+        return jsonify({"code": 1, "msg": "任务不存在"})
+    return jsonify({"code": 0, "data": task.to_dict()})
 
 
 @api_bp.route("/tasks/<int:pk>/pause", methods=["POST"])
@@ -2177,6 +2255,8 @@ def discover_download_song():
     song_id 字符串透传：netease 为数字 ID，QQ 为 songmid（非数字字符串）
     force=true 时已下载成功的歌曲仍重新入队（前端二次确认后使用），
     正在下载中的任务仍会被拦截
+    name 不传时按 song_id 查歌名歌手（MCP 只给平台和 ID 时）
+    返回 data：{"task_id": 任务 pk}，用 GET /api/tasks/<pk> 查进度和结果
     """
     data = _json_body()
     song_id = data.get("song_id")
@@ -2187,11 +2267,18 @@ def discover_download_song():
     force = data.get("force") in (True, "true", 1, "1")
     if not song_id:
         return jsonify({"code": 1, "msg": "缺少 song_id"})
+    platform = _req_platform()
+    # 没给歌名：查一次（QQ、酷狗下载时不再查歌名，空歌名会被判失败）
+    if not name:
+        try:
+            name, artists, _ = _song_title_artist(platform, song_id)
+        except LinkError as e:
+            return jsonify({"code": 1, "msg": str(e)})
 
     tm = _get_task_manager()
-    ok = tm.download_single_song(song_id, name, artists, fee, platform=_req_platform(), force=force)
-    if ok:
-        return jsonify({"code": 0, "msg": f"已加入下载队列: {name}"})
+    task_id = tm.download_single_song(song_id, name, artists, fee, platform=platform, force=force)
+    if task_id is not None:
+        return jsonify({"code": 0, "data": {"task_id": task_id}, "msg": f"已加入下载队列: {name}"})
     # force 时 success 拦截已跳过，返回 False 只可能是活跃任务拦截
     return jsonify({"code": 1, "msg": "该歌曲正在下载中" if force else "该歌曲已下载或正在下载中"})
 
