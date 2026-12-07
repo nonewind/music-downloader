@@ -592,9 +592,14 @@ def add_by_link():
         return jsonify({"code": 1, "msg": str(e)})
     # fee 未知按 VIP 传（与音质升级同一约定：VIP 账号能下免费歌，反之不行）
     task_id = tm.download_single_song(item_id, name, artists, 1, platform=platform)
-    if task_id is None:
-        return jsonify({"code": 1, "msg": f"「{name}」已下载或正在下载中"})
-    return jsonify({"code": 0, "data": {"task_id": task_id}, "msg": f"已加入下载队列: {name}"})
+    if task_id is not None:
+        return jsonify({"code": 0, "data": {"task_id": task_id}, "msg": f"已加入下载队列: {name}"})
+    # 没入队：正在下载就给出那个任务号，否则就是已经下过
+    active_pk = tm.active_task_pk(item_id, platform)
+    if active_pk is not None:
+        return jsonify({"code": 1, "data": {"task_id": active_pk},
+                        "msg": f"「{name}」已在下载队列里"})
+    return jsonify({"code": 1, "msg": f"「{name}」已经下载过"})
 
 
 @api_bp.route("/playlists/<int:pid>", methods=["PUT"])
@@ -2256,7 +2261,8 @@ def discover_download_song():
     force=true 时已下载成功的歌曲仍重新入队（前端二次确认后使用），
     正在下载中的任务仍会被拦截
     name 不传时按 song_id 查歌名歌手（MCP 只给平台和 ID 时）
-    返回 data：{"task_id": 任务 pk}，用 GET /api/tasks/<pk> 查进度和结果
+    返回 data：{"task_id": 任务 pk}，用 GET /api/tasks/<pk> 查进度和结果；
+    已在队列里时 code=1，data 里是那个任务的 task_id
     """
     data = _json_body()
     song_id = data.get("song_id")
@@ -2279,8 +2285,13 @@ def discover_download_song():
     task_id = tm.download_single_song(song_id, name, artists, fee, platform=platform, force=force)
     if task_id is not None:
         return jsonify({"code": 0, "data": {"task_id": task_id}, "msg": f"已加入下载队列: {name}"})
-    # force 时 success 拦截已跳过，返回 False 只可能是活跃任务拦截
-    return jsonify({"code": 1, "msg": "该歌曲正在下载中" if force else "该歌曲已下载或正在下载中"})
+    # 没入队：正在下载就给出那个任务号（force 时只可能是这种）
+    active_pk = tm.active_task_pk(song_id, platform)
+    if active_pk is not None:
+        return jsonify({"code": 1, "data": {"task_id": active_pk},
+                        "msg": f"「{name}」已在下载队列里"})
+    # 否则就是已经下过
+    return jsonify({"code": 1, "msg": f"「{name}」已经下载过；要重新下载，请带上 force=true"})
 
 
 # ======================================================================

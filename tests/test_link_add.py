@@ -179,6 +179,9 @@ class _StubTM:
         # 入队成功回任务 pk，已下载或在下载中回 None
         return 1 if self.song_ok else None
 
+    def active_task_pk(self, song_id, platform):
+        return None
+
 
 class _StubClient:
     def __init__(self, title="晴天", artist="周杰伦", playlist=None):
@@ -250,7 +253,7 @@ def test_song_already_downloaded(client, stubs):
     tm.song_ok = False
     body = _post(client, "https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV")
     assert body["code"] == 1
-    assert "已下载" in body["msg"]
+    assert "已经下载过" in body["msg"]
 
 
 def test_album_link_enqueues_album(client, stubs):

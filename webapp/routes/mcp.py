@@ -47,7 +47,7 @@ TOOLS = [
     {
         "name": "search_songs",
         "description": "按歌名、歌手或专辑名搜索，只搜不下载。type=song 搜单曲，type=album 搜专辑。"
-                       "不传 platform 时三个平台一起搜，每条结果带 platform。"
+                       "不传 platform 时三个平台一起搜。每条结果都带 platform。"
                        "结果里 downloaded 表示已经下过，queued 在下载队列里，paused 已暂停；"
                        "单曲的 id 用于 download_song，专辑的 id 用于 download_album。",
         "inputSchema": {
@@ -68,7 +68,9 @@ TOOLS = [
         "name": "download_song",
         "description": "下载一首歌，加入下载队列，用设置好的账号、音质和下载目录。"
                        "song_id 来自 search_songs 或 parse_link 的结果，platform 要和结果里的一致。"
-                       "返回的 task_id 用于 get_task 查进度和结果。",
+                       "返回的 task_id 用于 get_task 查进度和结果。"
+                       "这首已在下载队列里时不重复加入，返回那个任务的 task_id；"
+                       "已经下过时不下载，要重新下载传 force=true。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -384,6 +386,12 @@ def _call_tool(name: str, args: dict) -> dict:
 
     # 步骤 4：接口的 code 非 0 或 HTTP 出错都算工具失败，原样把返回给 AI 看
     failed = status >= 400 or data["code"] != 0
+    # 指定平台的搜索结果也标上平台，和三个平台一起搜时一样
+    if name == "search_songs" and not failed:
+        items = []
+        for item in data["data"]["items"]:
+            items.append({"platform": args["platform"], **item})
+        data["data"]["items"] = items
     logger.info("MCP 工具 %s -> %s %s (%s)", name, method, path, "失败" if failed else "成功")
     return _tool_text(json.dumps(data, ensure_ascii=False), is_error=failed)
 

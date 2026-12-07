@@ -117,17 +117,28 @@ def _find_delivered_song(sid: str, platform: str):
     return None
 
 
+def _active_task_pk(sid: str, platform: str) -> int | None:
+    """该 (song_id, platform) 的在途任务（pending/downloading/paused）的 pk，没有返回 None
+
+    调用方须在 app context 内。
+    """
+    row = db.session.query(DownloadTask.pk).filter(
+        DownloadTask.song_id == sid,
+        DownloadTask.platform == platform,
+        DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
+    ).first()
+    if row is None:
+        return None
+    return row[0]
+
+
 def _active_task_exists(sid: str, platform: str) -> bool:
-    """该 (song_id, platform) 是否已有在途任务（pending/downloading/paused）
+    """该 (song_id, platform) 是否已有在途任务
 
     入队查重的唯一判据：在途任务跨歌单拦截，防止同一首歌重复入队。
     调用方须在 app context 内。
     """
-    return db.session.query(DownloadTask.pk).filter(
-        DownloadTask.song_id == sid,
-        DownloadTask.platform == platform,
-        DownloadTask.status.in_(ACTIVE_TASK_STATUSES),
-    ).first() is not None
+    return _active_task_pk(sid, platform) is not None
 
 
 # ----------------------------------------------------------------------
@@ -1367,6 +1378,11 @@ class TaskManager:
             task_pk = task.pk
         logger.info("单首下载入队: %s - %s (id=%s)", artists, name, song_id)
         return task_pk
+
+    def active_task_pk(self, song_id: str, platform: str) -> int | None:
+        """这首歌在途任务的 pk（单曲没能入队时，告诉调用方它已在哪个任务里）"""
+        with self.app.app_context():
+            return _active_task_pk(str(song_id), platform)
 
     def enqueue_upgrades(self, song_ids: list[str], platform: str = "netease") -> dict:
         """批量提交音质升级任务（UPG-03）

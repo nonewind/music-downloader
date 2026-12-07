@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from models import DownloadTask, Playlist, Setting, db
+from models import DownloadTask, Playlist, Setting, Song, db
 
 TOKEN = "s3cret-token-123"
 LAN = {"REMOTE_ADDR": "192.168.1.50"}
@@ -285,6 +285,42 @@ def test_download_song_without_name_then_get_task(make_app, monkeypatch):
 
     result, data = _call(c, "get_task", {"task_id": 9999})
     assert result["isError"] is True
+
+
+def test_download_song_already_queued_gives_task_id(make_app, monkeypatch):
+    c = make_app().test_client()
+    _fake_clients(monkeypatch)
+    _, data = _call(c, "download_song", {"song_id": "186016", "platform": "netease"})
+    first_id = data["data"]["task_id"]
+    # 再下一次：不重复入队，返回队列里那个任务号
+    result, data = _call(c, "download_song", {"song_id": "186016", "platform": "netease"})
+    assert result["isError"] is True
+    assert data["data"]["task_id"] == first_id
+    assert "已在下载队列里" in data["msg"]
+    assert DownloadTask.query.count() == 1
+
+
+def test_download_song_already_downloaded_mentions_force(make_app, monkeypatch, tmp_path):
+    c = make_app().test_client()
+    _fake_clients(monkeypatch)
+    song_file = tmp_path / "晴天.flac"
+    song_file.write_bytes(b"x")
+    db.session.add(Song(id="186016", platform="netease", name="晴天", artists="周杰伦",
+                        status="success", file_path=str(song_file)))
+    db.session.commit()
+    result, data = _call(c, "download_song", {"song_id": "186016", "platform": "netease"})
+    assert result["isError"] is True
+    assert "已经下载过" in data["msg"]
+    assert "force=true" in data["msg"]
+    assert DownloadTask.query.count() == 0
+
+
+def test_search_with_platform_tags_platform(make_app, monkeypatch):
+    c = make_app().test_client()
+    _fake_clients(monkeypatch)
+    result, data = _call(c, "search_songs", {"keyword": "晴天", "platform": "qq"})
+    assert result["isError"] is False
+    assert [(i["platform"], i["id"]) for i in data["data"]["items"]] == [("qq", "qq-1")]
 
 
 def test_list_history_passes_query(make_app):
