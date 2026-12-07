@@ -58,12 +58,14 @@ data/）下建 api/ 子目录，放入同名新文件，重启程序即优先使
 三、酷狗音乐（KuGouMusicApi）
 ------------------------------------------------
   对应 GitHub 项目：
-      https://github.com/Lines98/KuGouMusicApi
+      https://github.com/MakcRe/KuGouMusicApi
 
   Windows x64:   kugou_api_win.exe
   Linux   x64:   kugou_api_linux
 
-  内置版本为项目内置预编译包（已与 v1.5.1 兼容）；升级时下载同名文件覆盖。
+  内置版本取自上述项目 Releases v1.6.3（2026-10-27），和发布页文件逐字节一致。
+  注意：发布页上的文件名是 app_win.exe / app_linux，下载后改成上表的文件名
+  再覆盖本目录。
 
 ------------------------------------------------
 注意
