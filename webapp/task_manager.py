@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from sqlalchemy import func
+from sqlalchemy import case, func
 
 from models import (
     ACTIVE_TASK_STATUSES,
@@ -69,9 +69,17 @@ _HOURLY_PAUSE_SECONDS = 1800
 # 入队互斥锁（#17）：三处入队入口（_sync_playlist / download_single_song /
 # retry_failed）的「查重 → 删旧 → 插入 → put 队列」临界区必须整体原子，
 # 否则定时同步与手动重试并发时可产生同歌双 pending 任务（worker 串行处理
-# 两次）。锁粒度 = 单首入库动作（indexed 查询 + commit，毫秒级），不同入口
-# 之间可穿插；队列自身线程安全，put 必须在锁内保证"已入队者必可被查重看到"。
+# 两次）。锁粒度 = 单首入库动作（indexed 查询 + commit，毫秒级）；歌单同步
+# 是一个歌单一次提交（200 首几十毫秒）。队列自身线程安全，put 必须在锁内
+# 保证"已入队者必可被查重看到"。
 _enqueue_lock = threading.Lock()
+
+# 拉不到歌单内容时的统一原因
+_SYNC_FETCH_FAIL_REASON = "无法获取歌单详情（上游无响应或歌单不存在）"
+
+
+class SyncError(RuntimeError):
+    """歌单没同步成功：正在同步中，或拉不到歌单内容（文字直接给用户看）"""
 
 
 def _song_file_exists(song) -> bool:
@@ -697,6 +705,9 @@ class TaskManager:
         # 一首前先看这里，所以不打断正在下的那首。原来的队列条目留着，轮到时
         # 任务已不是 pending，会被状态守门跳过。只在内存里，重启后按加入顺序
         self._next_pks: list[int] = []
+        # 歌单同步锁：每个歌单一把（_acquire_sync_lock），_sync_locks_guard 只保护字典本身
+        self._sync_locks_guard = threading.Lock()
+        self._sync_locks: dict[int, threading.Lock] = {}
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -954,7 +965,24 @@ class TaskManager:
     # ------------------------------------------------------------------
     def _sync_all_playlists(self) -> None:
         """定时任务：扫描所有已启用的歌单，把新歌加入下载队列"""
-        self.sync_all()
+        _total, problems = self.sync_all()
+        for msg in problems:
+            logger.warning("定时同步：%s", msg)
+
+    def _acquire_sync_lock(self, playlist_id: int):
+        """取「单个歌单同步」锁，不等待；拿到返回锁，正在同步返回 None
+
+        按歌单各一把锁：不同歌单可以同时同步，同一歌单的定时同步和手动同步
+        撞上时后来的直接放弃，不叠加。调用方必须 try/finally 释放。
+        """
+        with self._sync_locks_guard:
+            lock = self._sync_locks.get(playlist_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._sync_locks[playlist_id] = lock
+        if lock.acquire(blocking=False):
+            return lock
+        return None
 
     def _sync_playlist(self, client: NeteaseProvider, playlist_id: int, platform: str = "netease") -> int:
         """同步单个歌单：拉取歌曲列表，过滤已下载，入队
@@ -963,6 +991,15 @@ class TaskManager:
             client: Provider 实例
             playlist_id: 歌单 ID
             platform: 平台标识，默认 netease
+
+        Returns:
+            新加入下载队列的歌曲数
+
+        Raises:
+            SyncError: 歌单正在同步，或拉不到歌单内容
+
+        去重用的数据一次查出（原来每首歌查 3~4 次库），新任务一个事务写入
+        （原来每首一次提交），200 首的歌单从几秒降到几十毫秒。
         """
         with self.app.app_context():
             pl = db.session.get(Playlist, playlist_id)
@@ -971,91 +1008,122 @@ class TaskManager:
             limit = pl.limit_count
             pl_name = pl.name
 
+        lock = self._acquire_sync_lock(playlist_id)
+        if lock is None:
+            raise SyncError(f"歌单「{pl_name}」正在同步，请稍后再试")
+        try:
+            return self._sync_playlist_locked(client, playlist_id, platform, pl_name, limit)
+        finally:
+            lock.release()
+
+    def _sync_playlist_locked(self, client: NeteaseProvider, playlist_id: int, platform: str,
+                              pl_name: str, limit: int) -> int:
+        """_sync_playlist 的正文（已拿到该歌单的同步锁）"""
+        # 第 1 步：拉歌单内容。拉不到要报出来，不能报成「已加入 0 首新歌」
         try:
             detail = client.get_playlist_detail(playlist_id, limit=limit)
         except Exception as e:
-            # 上游/解析层异常不得穿透到 sync_all：单歌单失败不拖垮整批同步
             logger.exception("拉取歌单 %s 详情失败: %s", pl_name, e)
-            return 0
+            raise SyncError(f"歌单「{pl_name}」同步失败：{_SYNC_FETCH_FAIL_REASON}") from e
         if not detail:
-            return 0
+            logger.warning("拉取歌单 %s 详情为空", pl_name)
+            raise SyncError(f"歌单「{pl_name}」同步失败：{_SYNC_FETCH_FAIL_REASON}")
         tracks = detail.get("tracks") or []
 
         with self.app.app_context():
-            pl = db.session.get(Playlist, playlist_id)
-            if pl:
-                pl.track_count = detail.get("track_count", len(tracks))
-                pl.last_synced_at = datetime.now()
-                db.session.commit()
-
-            new_tracks = []
-            excluded_count = 0
-            failed_skipped = 0
+            # 第 2 步：过滤不是字典的元素和没有 id 的占位曲目
+            # 上游返回 str/None 元素时 .get 会抛错，整个歌单本轮就中断了；
+            # 无 id 的曲目会让 "None" 进入 Song 主键，把该歌永久卡成"已下载"
+            valid: list[tuple[str, dict]] = []
             for t in tracks:
-                # 元素类型守卫（与 search_and_download:797 / download_album:879 对齐）：
-                # 上游返回 str/None 元素时 .get 抛 AttributeError，会被
-                # _sync_all_playlists 的 per-item except 吞掉 → 该歌单本轮
-                # 静默中断、新增 0 首，而自动同步是无人值守路径
                 if not isinstance(t, dict):
                     continue
-                # 无 id 的占位曲目（上游失效；QQ mid 缺失等）：跳过并入日志，
-                # 避免 str(None) == "None" 进入 Song 主键，把该歌永久卡成"已下载"。
-                # 必须在去重查询之前拦下，否则 "None" 会先进入下面两条 query。
                 sid = str(t.get("id") or "")
                 if not sid:
                     logger.warning("歌单 %s 存在无 id 曲目，已跳过: name=%r", pl_name, t.get("name"))
                     continue
-                existing = _find_delivered_song(sid, platform)
-                if existing:
+                valid.append((sid, t))
+            sids = [sid for sid, _ in valid]
+
+            # 第 3 步：一次查出去重要用的集合
+            delivered_ids = set()
+            for song in Song.query.filter(Song.id.in_(sids), Song.platform == platform,
+                                          Song.status == "success"):
+                # 有成功记录但文件已经不在盘上的，允许重新下载
+                if _song_file_exists(song):
+                    delivered_ids.add(song.id)
+                else:
+                    logger.info("歌曲 %s(%s) 有 success 记录但文件已不在磁盘（file_path=%r），允许重新下载",
+                                song.id, platform, song.file_path)
+            same_song = DownloadTask.song_id.in_(sids) & (DownloadTask.platform == platform)
+            active_ids = {r[0] for r in db.session.query(DownloadTask.song_id).filter(
+                same_song, DownloadTask.status.in_(ACTIVE_TASK_STATUSES))}
+            in_playlist_ids = {r[0] for r in db.session.query(DownloadTask.song_id).filter(
+                same_song, DownloadTask.playlist_id == playlist_id)}
+            failed_in_playlist_ids = {r[0] for r in db.session.query(DownloadTask.song_id).filter(
+                same_song, DownloadTask.playlist_id == playlist_id, DownloadTask.status == "failed")}
+            keywords = self._exclude_keywords() if self._exclude_enabled("playlist") else []
+
+            # 第 4 步：逐首分类（已下载 → 在途 → 本歌单失败过 → 排除关键字 → 新歌）
+            skipped_tasks: list[DownloadTask] = []
+            new_tasks: list[DownloadTask] = []
+            seen: set[str] = set()       # 同一首歌在歌单里出现两次只算一次
+            excluded_count = 0
+            failed_skipped = 0
+            for sid, t in valid:
+                if sid in seen:
+                    continue
+                seen.add(sid)
+                tname = t.get("name") or ""
+                tartists = t.get("artists") or ""
+                if sid in delivered_ids:
                     # 已下载：在当前歌单记录一条"已下载"任务（不重复下载）
-                    already = DownloadTask.query.filter_by(
-                        song_id=sid, playlist_id=playlist_id, platform=platform
-                    ).first()
-                    if not already:
-                        task = DownloadTask(
-                            platform=platform,
-                            song_id=sid,
-                            song_name=t.get("name") or "",
-                            artists=t.get("artists") or "",
-                            playlist_id=playlist_id,
-                            playlist_name=pl_name,
-                            status="skipped",
-                            progress=100,
-                        )
-                        db.session.add(task)
-                        db.session.commit()
+                    if sid not in in_playlist_ids:
+                        skipped_tasks.append(DownloadTask(
+                            platform=platform, song_id=sid, song_name=tname, artists=tartists,
+                            playlist_id=playlist_id, playlist_name=pl_name,
+                            status="skipped", progress=100,
+                        ))
                     continue
-                # ① 全局在途去重（跨歌单拦截，防止重复下载）
-                if _active_task_exists(sid, platform):
+                # 全局在途去重（跨歌单拦截，防止重复下载）
+                if sid in active_ids:
                     continue
-                # ② 同歌单内已有 failed 终态 → 自动同步不再重试
+                # 同歌单内已有 failed 终态 → 自动同步不再重试
                 # （限定本歌单：A 歌单失败过的歌，B 歌单首次同步仍可尝试；手动 /api/retry 不受影响）
-                failed = DownloadTask.query.filter(
-                    DownloadTask.song_id == sid,
-                    DownloadTask.platform == platform,
-                    DownloadTask.playlist_id == playlist_id,
-                    DownloadTask.status == "failed",
-                ).first()
-                if failed:
+                if sid in failed_in_playlist_ids:
                     failed_skipped += 1
                     continue
-                # 排除关键字过滤（仅当 scope 包含 playlist 时）
-                _tname = t.get("name") or ""
-                _tartists = t.get("artists") or ""
-                if self._exclude_enabled("playlist") and self._should_exclude(_tname, _tartists):
+                if self._should_exclude(tname, tartists, keywords):
                     excluded_count += 1
-                    logger.info("歌单同步跳过(命中排除关键字): %s - %s", _tartists, _tname)
+                    logger.info("歌单同步跳过(命中排除关键字): %s - %s", tartists, tname)
                     continue
-                new_tracks.append(t)
+                new_tasks.append(DownloadTask(
+                    platform=platform, song_id=sid, song_name=tname, artists=tartists,
+                    playlist_id=playlist_id, playlist_name=pl_name,
+                    status="pending", fee=t.get("fee", 0),
+                ))
 
-            for t in new_tracks:
-                self._enqueue_new_task(str(t.get("id") or ""), platform, t.get("name") or "",
-                                       t.get("artists") or "", playlist_id, pl_name,
-                                       t.get("fee", 0))
+            # 第 5 步：一个事务写入，提交后再入队（#17：锁内重查在途，防止和
+            # 手动下载、重试同时入队同一首歌）
+            with _enqueue_lock:
+                new_sids = [t.song_id for t in new_tasks]
+                now_active = {r[0] for r in db.session.query(DownloadTask.song_id).filter(
+                    DownloadTask.song_id.in_(new_sids), DownloadTask.platform == platform,
+                    DownloadTask.status.in_(ACTIVE_TASK_STATUSES))}
+                new_tasks = [t for t in new_tasks if t.song_id not in now_active]
+                pl = db.session.get(Playlist, playlist_id)
+                if pl:
+                    pl.track_count = detail.get("track_count", len(tracks))
+                    pl.last_synced_at = datetime.now()
+                db.session.add_all(skipped_tasks)
+                db.session.add_all(new_tasks)
+                db.session.commit()
+                for t in new_tasks:
+                    self._task_queue.put(t.pk)
 
             logger.info("歌单 [%s] 新增 %d 首到下载队列（排除 %d 首，曾失败跳过 %d 首）",
-                        pl_name, len(new_tracks), excluded_count, failed_skipped)
-            return len(new_tracks)
+                        pl_name, len(new_tasks), excluded_count, failed_skipped)
+            return len(new_tasks)
 
     def sync_playlist(self, playlist_id: int, platform: str = "netease") -> int:
         """同步单个歌单
@@ -1066,6 +1134,9 @@ class TaskManager:
 
         Returns:
             新增到下载队列的歌曲数
+
+        Raises:
+            SyncError: 歌单正在同步，或拉不到歌单内容
         """
         # 优先从 Playlist 记录读取平台归属
         with self.app.app_context():
@@ -1075,53 +1146,54 @@ class TaskManager:
         client = self._get_client_default(platform=platform)
         return self._sync_playlist(client, playlist_id, platform=platform)
 
-    def sync_all(self, platform: str = "netease") -> int:
+    def sync_all(self, platform: str = "netease") -> tuple[int, list[str]]:
         """同步所有已启用的歌单
 
         Args:
             platform: 平台标识（歌单记录已有平台时以记录为准）
 
         Returns:
-            新增到下载队列的歌曲总数
+            (新增到下载队列的歌曲总数, 没同步成功的歌单各一句原因)
         """
         with self.app.app_context():
             playlists = Playlist.query.filter_by(enabled=True).all()
             pl_list = [(p.id, p.name, p.platform or platform or "netease") for p in playlists]
         if not pl_list:
             logger.info("没有已启用的歌单，跳过同步")
-            return 0
+            return 0, []
         # 按平台分组，每组用对应平台的默认客户端
         groups: dict[str, list[tuple[int, str]]] = {}
         for pl_id, pl_name, pl_platform in pl_list:
             groups.setdefault(pl_platform, []).append((pl_id, pl_name))
         total = 0
+        problems: list[str] = []
         for plat, group in groups.items():
             client = self._get_client_default(platform=plat)
             for pl_id, pl_name in group:
-                # 单歌单容错：一个坏歌单不得让「同步全部」整批中断，
-                # 后排歌单仍能正常入库（与 _sync_all_playlists 的 per-item except 对齐）
+                # 单歌单容错：一个坏歌单不得让「同步全部」整批中断
                 try:
                     total += self._sync_playlist(client, pl_id, platform=plat)
+                except SyncError as e:
+                    problems.append(str(e))
                 except Exception as e:
                     logger.exception("同步歌单 %s 失败: %s", pl_name, e)
-        return total
+                    problems.append(f"歌单「{pl_name}」同步失败：{e}")
+        return total, problems
 
     # ------------------------------------------------------------------
     # 排除关键字过滤 + 搜索下载
     # ------------------------------------------------------------------
-    def _should_exclude(self, name: str, artists: str = "") -> bool:
+    def _exclude_keywords(self) -> list[str]:
+        """读取排除关键字配置（英文逗号分隔，去掉空白和空项）"""
+        keywords_str = Setting.get("exclude_keywords", "")
+        return [k.strip() for k in keywords_str.split(",") if k.strip()]
+
+    def _should_exclude(self, name: str, artists: str, keywords: list[str]) -> bool:
         """检查歌曲是否命中排除关键字
 
-        读取 exclude_keywords 配置（英文逗号分隔），对每个关键字做
-        大小写不敏感子串匹配，同时检查歌名和歌手名，命中任意一个返回 True。
+        对每个关键字做大小写不敏感子串匹配，同时检查歌名和歌手名，命中任意
+        一个返回 True。keywords 由调用方在循环外读一次（_exclude_keywords）。
         """
-        keywords_str = Setting.get("exclude_keywords", "")
-        if not keywords_str:
-            return False
-        # 按英文逗号分割，去除空白，忽略空字符串
-        keywords = [k.strip() for k in keywords_str.split(",") if k.strip()]
-        if not keywords:
-            return False
         haystack = f"{name} {artists}".lower()
         return any(kw.lower() in haystack for kw in keywords)
 
@@ -1159,7 +1231,7 @@ class TaskManager:
         total = len(tracks)
         enqueued = excluded = skipped = 0
         with self.app.app_context():
-            search_scope_enabled = self._exclude_enabled("search")
+            keywords = self._exclude_keywords() if self._exclude_enabled("search") else []
             for t in tracks:
                 if not isinstance(t, dict):
                     continue
@@ -1168,7 +1240,7 @@ class TaskManager:
                     continue
                 tname = t.get("name") or ""
                 tartists = t.get("artists") or ""
-                if search_scope_enabled and self._should_exclude(tname, tartists):
+                if self._should_exclude(tname, tartists, keywords):
                     excluded += 1
                     logger.info("%s跳过(命中排除关键字): %s - %s", label, tartists, tname)
                     continue
@@ -2347,31 +2419,45 @@ class TaskManager:
         with self._control_lock:
             return self._pause_all
 
-    def has_active_task(self) -> bool:
-        """是否存在未被暂停的在途任务（驱动前端导航栏"下载中/空闲"指示器）
-
-        全部暂停时返回 False —— 否则导航栏会恒显"下载中..."，
-        与用户刚点下的"暂停全部"语义直接冲突
-        """
-        with self.app.app_context():
-            return db.session.query(DownloadTask.pk).filter(
-                DownloadTask.status.in_(RUNNABLE_TASK_STATUSES)
-            ).first() is not None
-
     # ------------------------------------------------------------------
     # 状态查询
     # ------------------------------------------------------------------
-    def get_active_tasks(self) -> list[dict]:
+    def get_active_tasks(self, page: int = 1, per_page: int | None = None) -> list[dict]:
+        """在途任务（pending + downloading + paused），按实际下载顺序排
+
+        顺序：正在下的在最前，然后是优先的（按点击顺序），其余按加入顺序。
+        per_page 为 None 时返回全部；否则只返回第 page 页。
+        """
         with self.app.app_context():
-            tasks = DownloadTask.query.filter(
+            with self._control_lock:
+                next_pks = list(self._next_pks)
+            # 第 1 步：排序键。正在下的 0，点过优先还在等的 1，其余 2
+            is_prioritized = DownloadTask.pk.in_(next_pks) & (DownloadTask.status == "pending")
+            rank = case(
+                (DownloadTask.status == "downloading", 0),
+                (is_prioritized, 1),
+                else_=2,
+            )
+            order = [rank]
+            # 优先的按点击顺序（没有优先的歌时不需要这一列）
+            if next_pks:
+                click_order = case({pk: i for i, pk in enumerate(next_pks)},
+                                   value=DownloadTask.pk, else_=0)
+                order.append(click_order)
+            order += [DownloadTask.created_at, DownloadTask.pk]
+
+            # 第 2 步：查当前页
+            query = DownloadTask.query.filter(
                 DownloadTask.status.in_(ACTIVE_TASK_STATUSES)
-            ).order_by(DownloadTask.created_at).all()
-            # 关联账号名（一次查询建映射，避免逐任务查账号）
+            ).order_by(*order)
+            if per_page is not None:
+                query = query.offset((page - 1) * per_page).limit(per_page)
+            tasks = query.all()
+
+            # 第 3 步：关联账号名（一次查询建映射，避免逐任务查账号）
             acc_ids = {t.account_id for t in tasks if t.account_id}
             names = dict(db.session.query(Account.id, Account.name).filter(
                 Account.id.in_(acc_ids)).all()) if acc_ids else {}
-            with self._control_lock:
-                next_pks = list(self._next_pks)
             result = []
             for t in tasks:
                 d = t.to_dict()
@@ -2379,17 +2465,58 @@ class TaskManager:
                 # 已点过「优先下载」、还在等待的，下载页显示「优先」
                 d["prioritized"] = t.pk in next_pks and t.status == "pending"
                 result.append(d)
-            # 按实际下载顺序排：正在下的在最前，然后是优先的（按点击顺序），
-            # 其余保持加入顺序
-            def download_order(d):
-                if d["status"] == "downloading":
-                    return (0, 0)
-                elif d["prioritized"]:
-                    return (1, next_pks.index(d["pk"]))
-                else:
-                    return (2, 0)
-            result.sort(key=download_order)
             return result
+
+    def get_task_summary(self) -> dict:
+        """在途任务的汇总，给全站 2 秒一次的状态轮询用
+
+        返回内容和在途任务数量无关，只有几个数：
+            counts        各状态数量 {pending, downloading, paused}
+            total         在途任务总数
+            has_active    有没有没暂停的在途任务（导航栏和下载条用）
+            paused_all    是否处于「暂停全部」
+            downloading   正在下的那首 {pk, platform, song_id, song_name, artists, progress}，没有为 None
+            batch_done / batch_total  这一批已完成数和总数
+            failed_count  失败记录数（只计 kind=normal，和下载记录页失败重试栏口径一致）
+        """
+        with self.app.app_context():
+            # 第 1 步：各状态数量
+            counts = {status: 0 for status in ACTIVE_TASK_STATUSES}
+            rows = db.session.query(DownloadTask.status, func.count(DownloadTask.pk)).filter(
+                DownloadTask.status.in_(ACTIVE_TASK_STATUSES)
+            ).group_by(DownloadTask.status).all()
+            for status, n in rows:
+                counts[status] = n
+
+            # 第 2 步：正在下的那首
+            current = DownloadTask.query.filter_by(status="downloading").first()
+            downloading = None
+            if current:
+                downloading = {
+                    "pk": current.pk,
+                    "platform": current.platform,
+                    "song_id": current.song_id,
+                    "song_name": current.song_name,
+                    "artists": current.artists,
+                    "progress": current.progress,
+                }
+
+            # 第 3 步：整批进度要全部在途任务的 pk
+            active_pks = [pk for (pk,) in db.session.query(DownloadTask.pk).filter(
+                DownloadTask.status.in_(ACTIVE_TASK_STATUSES))]
+            failed_count = DownloadTask.query.filter_by(status="failed", kind="normal").count()
+
+        batch_done, batch_total = self.batch_counts(active_pks)
+        return {
+            "counts": counts,
+            "total": len(active_pks),
+            "has_active": counts["pending"] + counts["downloading"] > 0,
+            "paused_all": self.is_globally_paused(),
+            "downloading": downloading,
+            "batch_done": batch_done,
+            "batch_total": batch_total,
+            "failed_count": failed_count,
+        }
 
     def batch_counts(self, active_pks: list[int]) -> tuple[int, int]:
         """这一批的（已完成数, 总数）。

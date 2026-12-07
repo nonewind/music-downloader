@@ -12,7 +12,8 @@
 - DELETE /api/songs/<pk>          删除记录（?delete_file=1 同时删除该行记录指向的本地音乐文件）
 - POST   /api/songs/batch-delete  批量删除记录（{"pks":[...], "delete_file":bool}）
 - POST   /api/retry               重试失败歌曲（支持单首/全部，可带 platform 限定平台）
-- GET    /api/tasks               获取当前活跃任务进度
+- GET    /api/tasks               分页获取在途任务（?page&per_page，默认 50 条，最多 200）
+- GET    /api/tasks/status        在途任务汇总（全站轮询用：各状态数量、正在下的那首、整批进度、失败数）
 - POST   /api/tasks/<pk>/pause    暂停指定下载任务（保留 .part 断点）
 - POST   /api/tasks/<pk>/resume   继续指定下载任务（断点续传）
 - POST   /api/tasks/<pk>/prioritize 优先下载：等待中的任务排到其它等待中的歌前面
@@ -68,6 +69,7 @@ from library import (LibraryBusyError, album_folder_for, album_rows, ensure_not_
                      plan_move_songs, remove_empty_dirs, split_album_dir, suggest_placement)
 from paths import current_output_dir
 from task_manager import (
+    SyncError,
     UPGRADE_BATCH_LIMIT,
     UPGRADE_COOLDOWN_DAYS,
     _month_start,
@@ -589,6 +591,9 @@ def sync_playlist(pid: int):
     # 兜底为业务错误码：上游/解析层意外异常时前端能正常提示，而不是弹 HTML 报错页
     try:
         count = tm.sync_playlist(pid)
+    except SyncError as e:
+        # 正在同步 / 拉不到歌单内容：原因直接给用户看
+        return jsonify({"code": 1, "msg": str(e)})
     except Exception as e:
         logger.exception("同步歌单 %s 失败: %s", pid, e)
         return jsonify({"code": 1, "msg": f"同步失败: {e}"}), 200
@@ -597,13 +602,19 @@ def sync_playlist(pid: int):
 
 @api_bp.route("/sync-all", methods=["POST"])
 def sync_all():
-    """同步所有已启用的歌单"""
+    """同步所有已启用的歌单
+
+    有歌单没同步成功时返回 code 1，msg 里同时写已加入的数量和每个失败歌单的原因
+    """
     tm = _get_task_manager()
     try:
-        count = tm.sync_all()
+        count, problems = tm.sync_all()
     except Exception as e:
         logger.exception("同步全部歌单失败: %s", e)
         return jsonify({"code": 1, "msg": f"同步失败: {e}"}), 200
+    if problems:
+        msg = f"已加入 {count} 首新歌到下载队列；" + "；".join(problems)
+        return jsonify({"code": 1, "msg": msg})
     return jsonify({"code": 0, "msg": f"已加入 {count} 首新歌到下载队列"})
 
 
@@ -692,7 +703,8 @@ def get_songs():
         kind (可选: normal/upgrade，任务类型；失败重试栏用 kind=normal
               只统计「全部重试」能处理的失败记录)
     """
-    page = _safe_int(request.args.get("page", 1), 1, lo=1)
+    # page 设上限：偏移量太大时数据库报溢出错误
+    page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=100000)
     per_page = _safe_int(request.args.get("per_page", 20), 20, lo=1, hi=500)
     status = request.args.get("status", "")
     keyword = request.args.get("keyword", "").strip()
@@ -1021,31 +1033,38 @@ def retry_failed():
 # ======================================================================
 @api_bp.route("/tasks")
 def get_tasks():
-    """获取当前活跃任务（pending + downloading + paused）
+    """分页获取在途任务（pending + downloading + paused）
 
-    额外返回：
-        paused_all: 是否处于「暂停全部」状态
-        has_active: 是否存在未暂停的在途任务（驱动导航栏"下载中/空闲"指示器，
-                    避免全部暂停时恒显"下载中"）
-        failed_count: 失败记录数（只计 kind=normal，口径与下载页失败重试栏
-                    的 /api/songs?status=failed&kind=normal 一致），供每个页面
-                    的导航角标和底部下载条显示
-        batch_done / batch_total: 这一批已完成数和总数，底部下载条显示整批进度
+    参数：page（默认 1）、per_page（默认 50，最多 200）
+    返回：
+        data        这一页的任务，按实际下载顺序排
+        total / pages / page / per_page  分页信息
+        其余字段同 /api/tasks/status（counts、has_active、paused_all、
+        downloading、batch_done、batch_total、failed_count）
     """
+    # page 设上限：偏移量太大时数据库报溢出错误
+    page = _safe_int(request.args.get("page", 1), 1, lo=1, hi=100000)
+    per_page = _safe_int(request.args.get("per_page", 50), 50, lo=1, hi=200)
     tm = _get_task_manager()
-    failed_count = DownloadTask.query.filter_by(status="failed", kind="normal").count()
-    tasks = tm.get_active_tasks()
-    active_pks = [t["pk"] for t in tasks]
-    batch_done, batch_total = tm.batch_counts(active_pks)
+    summary = tm.get_task_summary()
+    tasks = tm.get_active_tasks(page=page, per_page=per_page)
+    total = summary["total"]
+    pages = (total + per_page - 1) // per_page
     return jsonify({
         "code": 0,
         "data": tasks,
-        "batch_done": batch_done,
-        "batch_total": batch_total,
-        "paused_all": tm.is_globally_paused(),
-        "has_active": tm.has_active_task(),
-        "failed_count": failed_count,
+        "page": page,
+        "pages": pages,
+        "per_page": per_page,
+        **summary,
     })
+
+
+@api_bp.route("/tasks/status")
+def get_tasks_status():
+    """在途任务汇总（全站轮询用，返回内容和任务数量无关）"""
+    tm = _get_task_manager()
+    return jsonify({"code": 0, **tm.get_task_summary()})
 
 
 @api_bp.route("/tasks/<int:pk>/pause", methods=["POST"])
