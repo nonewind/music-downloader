@@ -39,7 +39,13 @@ from models import (
     db,
     get_api_base_url,
 )
-from core.downloader import DownloadAborted, Downloader, build_filename, sanitize_filename
+from core.downloader import (
+    DownloadAborted,
+    Downloader,
+    SizeMismatchError,
+    build_filename,
+    sanitize_filename,
+)
 from core.audio_fingerprint import audio_fingerprint
 from core.metadata import write_tags
 from core.organizer import AUDIO_EXTS
@@ -360,6 +366,26 @@ def _safe_int(value, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _describe_download_failure(downloader, tried_n: int) -> str:
+    """downloader.download() 返回 None 时的失败文案
+
+    download() 重试耗尽只返回 None，末次原因在 downloader.last_error。
+    大小不足单独归类：酷狗对非 VIP 账号的 VIP 歌会返回「声称完整
+    fileSize、实际仅 60 秒试听」的直链且 is_trial 恒为 False，只能在
+    下载阶段靠大小校验发现。其余失败把末次错误附在固定前缀之后。
+    """
+    suffix = f"（已尝试 {tried_n} 个账号）"
+    err = downloader.last_error
+    # 第一步：大小不足单独说明
+    if isinstance(err, SizeMismatchError):
+        return f"试听片段或音源不完整（常见原因：会员未生效或权益不足）{suffix}"
+    # 第二步：其他失败附上末次错误
+    detail = str(err).strip() if err is not None else ""
+    if detail:
+        return f"下载失败（重试耗尽）[{detail}]{suffix}"
+    return f"下载失败（重试耗尽）{suffix}"
 
 
 def _fetch_meta_with_retry(client, sid: str, write_lyric: bool, retries: int = 1):
@@ -1930,7 +1956,7 @@ class TaskManager:
             if try_next_account("下载失败"):
                 return
             self._mark_failed(task_pk, sid, sname, artists, pl_id, pl_name,
-                              f"下载失败（重试耗尽）（已尝试 {len(tried)} 个账号）",
+                              _describe_download_failure(downloader, len(tried)),
                               account_id=account.id, platform=account.platform)
             return
 
